@@ -1,4 +1,5 @@
 import fs from 'fs'
+import path from 'path'
 import util from 'util'
 import _ from 'lodash-es'
 import w from 'wsemi'
@@ -675,6 +676,262 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [seps.length * 2])
     })
 
+    //以下為<主鍵值>.json之檔名與路徑判定(sgud/rule R-DW-05): isFileName(依執行平台之規則)與isPathInside, 不合者不讀寫刪任何以其組出之路徑
+
+    //spyFs, 暫時包裝fs之各路徑函數並記錄傳入之字串, 目標路徑經block判定者拋錯而不執行
+    let spyFs = ({ block = () => false } = {}) => {
+        let names = ['lstatSync', 'statSync', 'existsSync', 'openSync', 'readFileSync', 'writeFileSync', 'unlinkSync', 'copyFileSync', 'createReadStream', 'createWriteStream', 'renameSync', 'rmSync']
+        let ori = {}
+        let paths = []
+        _.each(names, (n) => {
+            ori[n] = fs[n]
+            fs[n] = (...args) => {
+                let ps = _.filter(args.slice(0, 2), _.isString)
+                paths.push(...ps)
+                if (_.some(ps, block)) {
+                    throw Object.assign(new Error(`blocked ${n}`), { code: 'EPERM' })
+                }
+                return ori[n](...args)
+            }
+        })
+        return {
+            paths,
+            restore: () => {
+                Object.assign(fs, ori)
+            },
+        }
+    }
+
+    //withPlatform, 暫時以指定值取代process.platform(isFileName於呼叫時依此決定平台規則), 結束後還原
+    let withPlatform = async(platform, f) => {
+        let desc = Object.getOwnPropertyDescriptor(process, 'platform')
+        Object.defineProperty(process, 'platform', { ...desc, value: platform })
+        try {
+            return await f()
+        }
+        finally {
+            Object.defineProperty(process, 'platform', desc)
+        }
+    }
+
+    //chsWin, Windows檔名不允許之字元與冒號; chsSep, 各平台皆拒收之路徑分隔字元
+    let chsWin = ['<', '>', ':', '"', '|', '?', '*', '\u0001', '\u001f']
+    let chsSep = ['/', '\\']
+
+    //runNames, 新增、變更、刪除三類各含一般項與帶上列字元之項, 另一項新增失敗使本輪走逐項搬移; 帶字元之項不寫數據檔
+    let runNames = async(tag, platform) => {
+        let env = getEnv(tag)
+        putCurrent(env, [old('m1'), old('r1'), old('s1')])
+        let chs = [...chsWin, ...chsSep]
+        let idsAdd = _.map(chs, (c, i) => `a${i}${c}z`)
+        let idsMod = _.map(chs, (c, i) => `m${i}${c}z`)
+        let idsRem = _.map(chs, (c, i) => `r${i}${c}z`)
+        let download = [neu('a1'), neu('m1'), old('s1'), neu('aFail'), ..._.map(idsAdd, neu), ..._.map(idsMod, neu)]
+        let funDownload = async() => {
+            w.fsCleanFolder(env.fdDwAttime)
+            _.each([neu('a1'), neu('m1'), old('s1')], (v) => {
+                writeItem(env.fdDwAttime, v)
+            })
+            return _.cloneDeep(download)
+        }
+        let funGetCurrent = async() => {
+            return [old('m1'), old('r1'), old('s1'), ..._.map(idsMod, old), ..._.map(idsRem, old)]
+        }
+        let spy = spyFs()
+        let r = null
+        try {
+            r = await withPlatform(platform, () => {
+                return run(env, { funDownload, funGetCurrent, failAdd: ['aFail'] })
+            })
+        }
+        finally {
+            spy.restore()
+        }
+        //accessed, 本輪是否以該主鍵值之數據檔路徑呼叫過fs
+        let accessed = (fd, id) => {
+            return _.some(spy.paths, (p) => p.endsWith(`${fd}/${id}.json`))
+        }
+        return { env, r, chs, idsAdd, idsMod, idsRem, accessed }
+    }
+
+    //chkRoundNames, 本輪不取消、他項照常搬移, 帶字元之項照列success(僅不搬移)並計入warn之num
+    let chkRoundNames = ({ r, idsAdd, idsMod, idsRem, chs }) => {
+        assert.strict.equal(r.resEnd.msgCancel, '')
+        assert.strict.deepEqual(_.map(r.resEnd.failed, 'id'), ['aFail'])
+        assert.strict.deepEqual(_.sortBy(r.resEnd.success.add), _.sortBy(['a1', ...idsAdd]))
+        assert.strict.deepEqual(_.sortBy(r.resEnd.success.modify), _.sortBy(['m1', ...idsMod]))
+        assert.strict.deepEqual(_.sortBy(r.resEnd.success.remove), _.sortBy(['r1', ...idsRem]))
+        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [chs.length * 3])
+        assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('m1'), old('s1')]))
+        assert.strict.deepEqual(beforeEndErrors(r.msChange), [])
+        assert.strict.equal(r.argsBeforeEnd.length, 1)
+    }
+
+    it('Windows平台: 主鍵值帶冒號、< > " | ? *、控制字元或路徑分隔字元之項不讀寫刪其數據檔路徑, 本輪不取消且他項照常', async function() {
+        let o = await runNames('namesWin', 'win32')
+        chkRoundNames(o)
+        _.each(o.chs, (c, i) => {
+            let tag = JSON.stringify(c)
+            assert.ok(!o.accessed('dwAttime', o.idsAdd[i]), `add ${tag}`)
+            assert.ok(!o.accessed('dwAttime', o.idsMod[i]), `modify attime ${tag}`)
+            assert.ok(!o.accessed('dwCurrent', o.idsMod[i]), `modify current ${tag}`)
+            assert.ok(!o.accessed('dwCurrent', o.idsRem[i]), `remove ${tag}`)
+        })
+    })
+
+    it('非Windows平台(注入): 僅路徑分隔字元拒收, 冒號、< > " | ? *與控制字元照常作為檔名', async function() {
+        let o = await runNames('namesPosix', 'linux')
+        chkRoundNames(o)
+        _.each(o.chs, (c, i) => {
+            let tag = JSON.stringify(c)
+            let used = !_.includes(chsSep, c)
+            assert.strict.equal(o.accessed('dwAttime', o.idsAdd[i]), used, `add ${tag}`)
+            assert.strict.equal(o.accessed('dwAttime', o.idsMod[i]), used, `modify ${tag}`)
+            assert.strict.equal(o.accessed('dwCurrent', o.idsRem[i]), used, `remove ${tag}`)
+        })
+    })
+
+    it('Windows平台: 保留裝置名依預設規則照常作為檔名(不另拒)', async function() {
+        let env = getEnv('namesDevice')
+        let spy = spyFs()
+        let r = null
+        try {
+            r = await withPlatform('win32', () => {
+                return run(env, {
+                    download: [neu('a1'), neu('aFail')],
+                    funGetCurrent: async() => {
+                        return [old('nul')] //只列為刪除項且不建檔
+                    },
+                    failAdd: ['aFail'],
+                })
+            })
+        }
+        finally {
+            spy.restore()
+        }
+        assert.ok(_.some(spy.paths, (p) => p.endsWith('dwCurrent/nul.json')), 'device name rejected')
+        assert.strict.deepEqual(r.resEnd.success.remove, ['nul'])
+        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [1])
+    })
+
+    it('一般主鍵值(含空白、非ASCII、符號、數字、「.」與「..」)之數據檔照常搬移與刪除', async function() {
+        let env = getEnv('namesOk')
+        let ids = ['.', '..', 'x..y', 'a b', '中文', 'a(1)\'#%&;=,+@!~^`$[]{}', 123]
+        let itemsOld = _.map(ids, (id) => old(id))
+        putCurrent(env, [old('rm .x'), ...itemsOld])
+        let download = [..._.map(ids, (id) => neu(id)), neu('add 加.x'), neu('aFail')]
+        let r = await run(env, { download, failAdd: ['aFail'] })
+        assert.strict.deepEqual(warnsMove(r.msWarn), [])
+        assert.strict.deepEqual(r.snapCur, toFiles([..._.map(ids, (id) => neu(id)), neu('add 加.x')]))
+        assert.strict.equal(r.argsBeforeEnd.length, 1)
+    })
+
+    it('Windows上冒號之主鍵值不操作他檔之資料流: 不搬入、不刪除, 本輪不因此報錯', async function() {
+        if (process.platform !== 'win32') {
+            this.skip()
+        }
+        let env = getEnv('colonStream')
+        putCurrent(env, [old('s1')])
+        fs.writeFileSync(`${env.fdDwCurrent}/s1.json:x.json`, 'stream-x', 'utf8') //s1.json之資料流x.json, 其<主鍵值>為「s1.json:x」
+        let download = [old('s1'), neu('a1'), neu('ab:c'), neu('aFail')]
+        let funDownload = async() => {
+            w.fsCleanFolder(env.fdDwAttime)
+            _.each([old('s1'), neu('a1'), neu('ab:c')], (v) => {
+                writeItem(env.fdDwAttime, v) //「ab:c.json」寫成檔案ab之資料流
+            })
+            return _.cloneDeep(download)
+        }
+        let funGetCurrent = async() => {
+            return [old('s1'), old('s1.json:x')]
+        }
+        let r = await run(env, { funDownload, funGetCurrent, failAdd: ['aFail'] })
+        assert.strict.equal(fs.readFileSync(`${env.fdDwCurrent}/s1.json:x.json`, 'utf8'), 'stream-x')
+        assert.strict.deepEqual(r.snapCur, toFiles([old('s1'), neu('a1')]))
+        assert.strict.deepEqual(r.resEnd.success, { add: ['a1', 'ab:c'], modify: [], remove: ['s1.json:x'] })
+        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [2])
+        assert.strict.deepEqual(beforeEndErrors(r.msChange), [])
+        assert.strict.equal(r.argsBeforeEnd.length, 1)
+    })
+
+    it('fdDwCurrent給磁碟機代號時, 組出之磁碟根路徑不在該資料夾內, 不讀寫刪', async function() {
+        if (process.platform !== 'win32') {
+            this.skip() //磁碟機代號僅Windows之路徑語意
+        }
+        let drive = path.parse(process.cwd()).root.slice(0, 2)
+        assert.ok(path.resolve(drive) !== path.resolve(`${drive}/`), '工作目錄不得為磁碟根')
+        let env = getEnv('driveOnly')
+        let idAdd = 'zzTestDriveRootAdd'
+        let idRem = 'zzTestDriveRootRemove'
+        let reRoot = /^[A-Za-z]:[\\/]zzTestDriveRoot/
+        let items = [neu(idAdd), neu('aFail')]
+        let funDownload = async() => {
+            writeItem(env.fdDwAttime, neu(idAdd))
+            return _.cloneDeep(items)
+        }
+        let funGetCurrent = async() => {
+            return [old(idRem)]
+        }
+        let msChange = []
+        let argsBeforeEnd = []
+        let pm = w.genPm()
+        let spy = spyFs({ block: (p) => reRoot.test(p) }) //萬一以磁碟根路徑操作, 一律拋錯而不執行
+        try {
+            let ev = await WDwdataBuilder({
+                fdTagRemove: env.fdTagRemove,
+                fdDwAttime: env.fdDwAttime,
+                fdDwCurrent: drive,
+                fdTaskCpActualSrc: env.fdTaskCpActualSrc,
+                fdTaskCpSrc: env.fdTaskCpSrc,
+                useShowLog: false,
+                funDownload,
+                funGetCurrent,
+                funAdd: async(v) => {
+                    if (v.id === 'aFail') {
+                        throw new Error('mock fail add')
+                    }
+                },
+                funModify: async() => {},
+                funRemove: async() => {},
+                funBeforeEnd: async(res) => {
+                    argsBeforeEnd.push(_.cloneDeep(res))
+                },
+            })
+            ev.on('change', (msg) => {
+                msChange.push(_.cloneDeep(msg))
+            })
+            ev.on('end', () => {
+                pm.resolve()
+            })
+            await pm
+        }
+        finally {
+            spy.restore()
+        }
+        assert.ok(!_.some(spy.paths, (p) => reRoot.test(p)), 'drive root path accessed')
+        assert.strict.deepEqual(_.map(warnsMove(msChange), 'num'), [2])
+        assert.strict.deepEqual(beforeEndErrors(msChange), [])
+        assert.strict.equal(argsBeforeEnd.length, 1)
+        assert.strict.deepEqual(argsBeforeEnd[0].success, { add: [idAdd], modify: [], remove: [idRem] })
+    })
+
+    it('Windows上防抖刪除之主鍵值帶禁用字元時, 待刪標記寫不入而僅該項列failed, 本輪不取消且他項照常', async function() {
+        if (process.platform !== 'win32') {
+            this.skip() //非Windows可建立該名稱之標記檔
+        }
+        let env = getEnv('tagInvalid')
+        putCurrent(env, [old('r1'), old('s1')])
+        let download = [old('s1'), neu('a1')]
+        let funGetCurrent = async() => {
+            return [old('s1'), old('r1'), old('r?2')]
+        }
+        let r = await run(env, { download, funGetCurrent, timeToleranceRemove: 60000 })
+        assert.strict.equal(r.resEnd.msgCancel, '')
+        assert.strict.deepEqual(r.resEnd.failed, [{ id: 'r?2', mode: 'remove', event: 'proc-remove-callfun-remove', msg: 'failed to update task state' }])
+        assert.strict.deepEqual(r.resEnd.success, { add: ['a1'], modify: [], remove: ['r1'] })
+        assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), old('s1')]))
+        assert.strict.equal(r.argsBeforeEnd.length, 1)
+    })
+
     //beforeEndErrors, 取出結束前階段之error事件
     let beforeEndErrors = (ms) => {
         return _.filter(ms, (v) => {
@@ -696,7 +953,8 @@ describe('syncCurrent', function() {
             },
         })
         assert.strict.deepEqual(r.snapCur, toFiles([neu('a2'), neu('m1'), old('m2'), old('s1')]))
-        assert.strict.equal(beforeEndErrors(r.msChange).length, 1)
+        assert.strict.deepEqual(_.map(beforeEndErrors(r.msChange), 'msg'), ['failed to copy data file to fdDwCurrent'])
+        assert.strict.deepEqual(_.map(_.filter(r.msError, { event: 'proc-callfun-beforeEnd' }), 'msg'), ['failed to copy data file to fdDwCurrent'])
         assert.strict.deepEqual(r.argsBeforeEnd, [])
     })
 
@@ -718,7 +976,48 @@ describe('syncCurrent', function() {
             fs.unlinkSync = unlinkOri
         }
         assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('a2'), neu('m1'), old('m2'), old('r1'), old('s1')]))
-        assert.strict.equal(beforeEndErrors(r.msChange).length, 1)
+        assert.strict.deepEqual(_.map(beforeEndErrors(r.msChange), 'msg'), ['failed to delete data file from fdDwCurrent'])
+        assert.strict.deepEqual(r.argsBeforeEnd, [])
+    })
+
+    it('逐項搬移之刪除與複製皆失敗時, 只拋第1個(刪除)錯誤, 訊息固定且帶系統錯誤碼', async function() {
+        let env = getEnv('bothErr')
+        putCurrent(env)
+        let unlinkOri = fs.unlinkSync
+        fs.unlinkSync = (fp, ...args) => {
+            if (_.endsWith(String(fp).replaceAll('\\', '/'), 'bothErr/dwCurrent/r1.json')) {
+                throw Object.assign(new Error('mock unlink'), { code: 'EPERM' })
+            }
+            return unlinkOri(fp, ...args)
+        }
+        let logs = []
+        let logOri = console.log
+        console.log = (...args) => {
+            logs.push(util.format(...args))
+        }
+        let r = null
+        try {
+            r = await run(env, {
+                useShowLog: true,
+                failModify: ['m2'],
+                hook: {
+                    add: async(v) => {
+                        if (v.id === 'a1') {
+                            fs.mkdirSync(`${env.fdDwCurrent}/a1.json`) //使a1之複製目標成為資料夾
+                        }
+                    },
+                },
+            })
+        }
+        finally {
+            console.log = logOri
+            fs.unlinkSync = unlinkOri
+        }
+        assert.strict.deepEqual(r.snapCur, toFiles([neu('a2'), neu('m1'), old('m2'), old('r1'), old('s1')]))
+        assert.strict.deepEqual(_.map(beforeEndErrors(r.msChange), 'msg'), ['failed to delete data file from fdDwCurrent'])
+        let txt = _.filter(logs, (s) => s.includes('failed to delete data file from fdDwCurrent'))
+        assert.strict.equal(txt.length, 1)
+        assert.ok(txt[0].includes(`code: 'EPERM'`), 'error code not kept')
         assert.strict.deepEqual(r.argsBeforeEnd, [])
     })
 

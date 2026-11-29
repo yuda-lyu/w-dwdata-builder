@@ -17,12 +17,14 @@
 
 > 需求出處:使用端回報(處理失敗之項亦被同步進 `fdDwCurrent`,以其為比對基準者永不重試)。前提:`w-data-scheduler` ≥ 1.0.77,單項失敗不中止本輪,本輪結果 `{ success: { add, modify, remove }, failed, msgCancel }` 交 `funBeforeEnd` 與 `end` 事件。
 > 站點盤點指令:`git grep -nE "fsSyncFolder|fsCopyFile|fsDeleteFile|funBeforeEndNec|funBeforeEndCall" -- src`;寫入或刪除 `fdDwCurrent` 內容之呼叫只限 `funBeforeEndNec`(完全同步)與 `moveItems`(逐項搬移)。
+> 判定與轉錯之盤點指令(R-DW-05):`git grep -nE "getFpItem|isFileName|isPathInside|chkFsResult|fsIs(File|Folder)|path\.|lstat|isDirectory|\.error\b" -- src`;`getFpItem` 為本庫唯一以主鍵值組路徑之處,本庫之 `.error` 只剩紀錄通道名稱,不直接讀結果物件。
 
 | 條號 | 規則 | 判準 / 對應測試 | 狀態 |
 |---|---|---|---|
 | R-DW-01 | 只讓處理成功之項進 `fdDwCurrent`:①`msgCancel` 非空字串(或未收到結果)時不同步;②完成判定只取正向證據:成功項總數(add+modify+remove)等於比對完成事件之 `numRemove+numAdd+numModify` 時,`fsSyncFolder(fdDwAttime, fdDwCurrent)` 完全同步;比對數未取得即視為未全部成功;③其餘(有失敗或未處理之項)僅逐項搬移成功項,不做資料夾同步,其他檔案維持前次內容(新增失敗者不出現、變更失敗者保留舊版、刪除失敗者不刪) | `test/unit-syncCurrent.test.mjs`(組合 64 格、取消 7 種、中途中止、重試至成功、防抖) | 已做 |
-| R-DW-02 | 逐項搬移以第 1 層之 `<主鍵值>.json` 對應各項:刪除項先刪(`fdDwCurrent`),新增與變更項後複製(`fdDwAttime` → `fdDwCurrent`);主鍵值不能作為單一檔名(`path.basename` 不等於檔名)者不操作;找不到數據檔之成功項不搬,發 1 筆 `warn` 事件 `move-data-to-current`(`num`、固定訊息,不含主鍵值與路徑),紀錄通道與監聽函數之錯誤依 R-DW-04 隔離;單項複製或刪除錯誤不中止其餘項,末了拋第 1 個錯誤(結束前階段記 `error`,不呼叫使用端 `funBeforeEnd`) | 同上(整批單檔、缺檔、路徑分隔字元、大小寫改名、複製與刪除失敗、warn 通道) | 已做 |
+| R-DW-02 | 逐項搬移以第 1 層之 `<主鍵值>.json` 對應各項:刪除項先刪(`fdDwCurrent`),新增與變更項後複製(`fdDwAttime` → `fdDwCurrent`);檔名與路徑不合 R-DW-05 者不操作;找不到數據檔(含不合者)之成功項不搬,仍留在本輪結果之 `success`,發 1 筆 `warn` 事件 `move-data-to-current`(`num`、固定訊息,不含主鍵值與路徑),紀錄通道與監聽函數之錯誤依 R-DW-04 隔離;單項複製或刪除錯誤不中止其餘項,末了拋第 1 個錯誤(結束前階段記 `error`,不呼叫使用端 `funBeforeEnd`) | 同上(整批單檔、缺檔、路徑分隔字元、大小寫改名、複製與刪除失敗、warn 通道) | 已做 |
 | R-DW-03 | `funBeforeEnd` 以排程器交來之本輪結果呼叫使用端 `funBeforeEnd(結果)`,呼叫時 `fdDwCurrent` 已更新完畢;`end` 事件與其他事件照樣往上傳;不設相容選項(原則 14) | `test/unit-syncCurrent.test.mjs`(結果與時點);`test/unit-srLog.test.mjs`(單項失敗之事件序列與 warn、console) | 已做 |
+| R-DW-05 | 本庫不自寫名稱、路徑、資料夾判定與結果物件轉錯,一律用 `wsemi`(≥ 1.9.86):①`<主鍵值>.json` 之檔名以 `isFileName`(預設平台規則,不給 `platform`、不開 `win32Strict`)、組出之路徑以 `isPathInside(資料夾, 路徑)` 判定,任一不合即不以該路徑呼叫任何檔案函數;新增與變更項之來源與目標兩路徑皆須合;不合者依 R-DW-02 之「找不到數據檔」處置,不取消本輪、不另列 `failed`;②資料夾判定用 `fsIsFolder`,不以 `lstat().isDirectory()` 自寫;③檔案函數之結果物件以 `chkFsResult` 轉錯,訊息固定為 `failed to delete data file from fdDwCurrent`、`failed to copy data file to fdDwCurrent`(系統錯誤碼在 `code`,不帶路徑與原訊息) | `test/unit-syncCurrent.test.mjs`:Windows 規則與非 Windows 規則(以暫時取代 `process.platform` 注入)之表列、保留裝置名照常、一般主鍵值照常、冒號之資料流、磁碟機代號資料夾(只有 `isPathInside` 能擋)、複製／刪除／兩者皆失敗之固定訊息與錯誤碼、防抖刪除之標記寫不入(排程器列 `failed`) | 已做 |
 
 ## 3. 使用端紀錄函數與監聽函數之錯誤隔離
 

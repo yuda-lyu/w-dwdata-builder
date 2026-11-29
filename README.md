@@ -194,6 +194,21 @@ ev.on('change', (msg) => {
 
 ## Breaking changes
 
+### Ids that cannot be a file name are not applied, and `wsemi` 1.9.86
+Applies to the release after 1.1.48. It needs `wsemi` 1.9.86 or later.
+
+- **Data file `<id>.json` of an item** (used when successful items are applied one by one): the name is checked with `isFileName` of `wsemi`, with the rules of the running platform, and the path must be inside the folder.
+    - **Before**: only ids that the platform treated as containing a path were left out. On Windows an id with a colon could reach something other than the data file of that item (such as a data stream of another file) and could make the end of the round fail. On other systems an id with a backslash was applied.
+    - **After**: ids with `/` or `\` on any system, and on Windows also ids with `: < > " | ? *` or control characters, are not applied. No data file of such an item is read, written or deleted, the other items are applied as usual, the item stays in `success` and is counted by the `warn` event `move-data-to-current` (`num`). A data file whose path would be outside its folder is not applied either, which happens when `fdDwAttime` or `fdDwCurrent` is a bare drive letter such as `D:`.
+- **Errors while applying successful items**: the `error` event of `proc-callfun-beforeEnd` (and `srLog.error`) now has the message `failed to delete data file from fdDwCurrent` or `failed to copy data file to fdDwCurrent` instead of a message such as `operation failed (code EPERM)`. The system error code is the `code` property of the error, shown in the console output when `useShowLog` is on.
+- **Task state** in `fdTaskCpActualSrc` and `fdTaskCpSrc` (from `wsemi` 1.9.86)
+    - **Before**: a task state that could not be read or written was ignored.
+    - **After**: if a folder cannot be used (for example a file is at that path, or a folder is at the path of its record file), the round stops at its start with an `error` event of `proc-coreDetect`; no function of yours is called, `fdDwCurrent` is not changed, and the `end` result is empty with an empty `msgCancel`. If a record file is damaged (not a JSON object) or cannot be written, each item that needs it is listed in `failed` with `failed to update task state` after your function has run, in every round until the file is fixed.
+- **Links** (from `wsemi` 1.9.86)
+    - A volume mount point junction that points into a different parent folder is now treated like any other junction: as `fdDwAttime` it makes the copy to `fdDwCurrent` fail, and as `fdDwCurrent` the files of removed items are no longer deleted by that copy.
+    - A file in `fdDwCurrent` that has other hard links is replaced instead of overwritten, so the other links keep their content.
+- **Migration**: use ids that are valid file names if each item is stored as `<id>.json`; do not parse the previous error messages; delete a damaged task record file (`fpHash.json`); use ordinary folders for the folder options.
+
 ### Errors of your logger and listeners no longer stop a round, and credentials are masked
 Applies to the release after 1.1.47. It needs `w-data-scheduler` 1.0.79 or later; its [Breaking changes](https://github.com/yuda-lyu/w-data-scheduler#breaking-changes) apply to this package as well (`funDownload` is its `funGetNew`).
 

@@ -1,4 +1,3 @@
-import path from 'path'
 import get from 'lodash-es/get.js'
 import each from 'lodash-es/each.js'
 import size from 'lodash-es/size.js'
@@ -14,6 +13,9 @@ import fsSyncFolder from 'wsemi/src/fsSyncFolder.mjs'
 import fsIsFile from 'wsemi/src/fsIsFile.mjs'
 import fsCopyFile from 'wsemi/src/fsCopyFile.mjs'
 import fsDeleteFile from 'wsemi/src/fsDeleteFile.mjs'
+import isFileName from 'wsemi/src/isFileName.mjs'
+import isPathInside from 'wsemi/src/isPathInside.mjs'
+import chkFsResult from 'wsemi/src/chkFsResult.mjs'
 import evEmit from 'wsemi/src/evEmit.mjs'
 import getErrorMessage from 'wsemi/src/getErrorMessage.mjs'
 import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
@@ -28,8 +30,9 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  * (1) 本輪取消(msgCancel有值，例如funAfterStart、funDownload、funGetCurrent或比對拋錯、無數據、無差異)時不同步；
  * (2) 比對出之項全部處理成功時，將fdDwAttime完全同步至fdDwCurrent；
  * (3) 有處理失敗或未處理之項時，僅逐項搬移處理成功之項：新增與變更項以fdDwAttime/<主鍵值>.json覆蓋fdDwCurrent內同名檔，刪除項移除fdDwCurrent/<主鍵值>.json，其餘檔案維持前次內容。
- * 故各項數據須各自存為第1層之<主鍵值>.json且該檔僅含該項。處理成功而找不到數據檔(含主鍵值帶路徑分隔字元)之項不搬移，下輪依funGetCurrent比對結果再處理，並發出1筆warn事件move-data-to-current(欄位num為項數)。
- * 檔案複製或刪除失敗時其餘項照常搬移，之後於結束前階段記錄error事件，且不呼叫funBeforeEnd
+ * 故各項數據須各自存為第1層之<主鍵值>.json且該檔僅含該項。處理成功而找不到數據檔之項不搬移，下輪依funGetCurrent比對結果再處理，並發出1筆warn事件move-data-to-current(欄位num為項數)。
+ * <主鍵值>.json不能作為單一檔名之項亦屬之，且不讀寫刪任何以其組出之路徑：主鍵值帶路徑分隔字元(「/」與「\」)，於Windows另含帶冒號、< > " | ? *或控制字元者(依wsemi之isFileName，按執行平台)。
+ * 檔案複製或刪除失敗時其餘項照常搬移，之後於結束前階段記錄error事件(訊息為failed to delete data file from fdDwCurrent或failed to copy data file to fdDwCurrent)，且不呼叫funBeforeEnd
  *
  * @param {Object} [opt={}] 輸入設定物件，預設{}
  * @param {String} [opt.keyId='keyId'] 輸入各筆數據之主鍵字串，預設'keyId'
@@ -333,13 +336,17 @@ let WDwdataBuilder = async(opt = {}) => {
     //numCompared, 本輪比對出之待處理項數(刪除、新增與變更), 由比對完成事件取得, 比對未完成時為null
     let numCompared = null
 
-    //getFpItem, 取得資料夾fd內主鍵值id之數據檔<id>.json路徑, id帶路徑分隔字元而不能作為單一檔名時回傳空字串, 避免操作到fd以外之檔案
+    //getFpItem, 取得資料夾fd內主鍵值id之數據檔<id>.json路徑; <id>.json不能作為單一檔名(isFileName, 依執行平台之規則)或組出之路徑不在fd之內(isPathInside)時回傳空字串, 避免操作到非該項數據檔之路徑
     let getFpItem = (fd, id) => {
         let fn = `${id}.json`
-        if (path.basename(fn) !== fn) {
+        if (!isFileName(fn)) {
             return ''
         }
-        return `${fd}/${fn}`
+        let fp = `${fd}/${fn}`
+        if (!isPathInside(fd, fp)) {
+            return ''
+        }
+        return fp
     }
 
     //warnSrLogFail, 使用端紀錄函數失效時之提示, 固定訊息不回顯原錯誤; console本身拋錯亦不得外拋(本函數亦於Promise之拒絕處理內呼叫)
@@ -405,10 +412,15 @@ let WDwdataBuilder = async(opt = {}) => {
         //errMove, 第1個搬移錯誤, 單項錯誤不中止其餘項之搬移
         let errMove = null
 
-        //keepError
-        let keepError = (r) => {
-            if (r.error && errMove === null) {
-                errMove = r.error
+        //keepError, 結果物件r失敗時以固定訊息msg轉為Error(系統錯誤碼於code), 只留第1個
+        let keepError = (r, msg) => {
+            try {
+                chkFsResult(r, msg)
+            }
+            catch (err) {
+                if (errMove === null) {
+                    errMove = err
+                }
             }
         }
 
@@ -419,17 +431,18 @@ let WDwdataBuilder = async(opt = {}) => {
                 numNoFile++
                 return
             }
-            keepError(fsDeleteFile(fp))
+            keepError(fsDeleteFile(fp), 'failed to delete data file from fdDwCurrent')
         })
 
         //add, modify
         each([...success.add, ...success.modify], (id) => {
             let fpSrc = getFpItem(fdDwAttime, id)
-            if (!fsIsFile(fpSrc)) {
+            let fpTar = getFpItem(fdDwCurrent, id)
+            if (fpTar === '' || !fsIsFile(fpSrc)) {
                 numNoFile++
                 return
             }
-            keepError(fsCopyFile(fpSrc, getFpItem(fdDwCurrent, id)))
+            keepError(fsCopyFile(fpSrc, fpTar), 'failed to copy data file to fdDwCurrent')
         })
 
         //check
