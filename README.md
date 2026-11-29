@@ -194,6 +194,21 @@ ev.on('change', (msg) => {
 
 ## Breaking changes
 
+### Errors of your logger and listeners no longer stop a round, and credentials are masked
+Applies to the release after 1.1.47. It needs `w-data-scheduler` 1.0.79 or later; its [Breaking changes](https://github.com/yuda-lyu/w-data-scheduler#breaking-changes) apply to this package as well (`funDownload` is its `funGetNew`).
+
+- **`srLog` functions** (`info`, `warn`, `error`)
+    - **Before**: a rejected promise (for example from an `async` logger) was unhandled, which ends a Node.js process by default. A synchronous throw could fail the stage in progress, for example cancel the round with `error at proc-callfun-download`. For the `warn` record `move-data-to-current` of this package, a synchronous throw was silently ignored and a rejection was unhandled.
+    - **After**: both are caught and the round continues. With `useShowLog` a fixed message (`srLog.info failed`, `srLog.warn failed` or `srLog.error failed`, without the original error) is printed. The returned promise is not awaited.
+- **Listeners of the returned object** (`change`, `end`)
+    - **Before**: a listener that threw synchronously could cancel the stage in progress or end the process. On the `move-data-to-current` event of this package it also prevented the `srLog.warn` call.
+    - **After**: the error is caught and the round continues. If you listen to the `error` event of the returned object, it receives `{ fun: 'listener', name, msg, args }` (`msg` is the thrown value, not masked). Otherwise `srLog.error` receives `{ event: 'listener-error', name, msg }`, and with `useShowLog` the console prints `change listener failed` or `end listener failed` with the error.
+    - Rejections of `async` listeners are not caught; handle errors inside your `async` listener.
+- **Credentials** such as URL passwords, `password=...`, `token=...` and `Bearer ...` are replaced by `***` in the `msg` of `error` events and in the console output.
+- **Delete tags** (`timeToleranceRemove > 0`): a broken tag file in `fdTagRemove` no longer stops the other pending removals; it is kept and reported as an `error` event. See the `w-data-scheduler` notes for the accepted time format.
+- **Folders** (`wsemi` 1.9.85, required by that scheduler version): `fdDwAttime` and `fdDwCurrent` must not be the same folder or contain each other, and `fdDwAttime` must not contain links (symbolic links or junctions). Otherwise, when every item succeeded and `fdDwAttime` is copied to `fdDwCurrent`, an `error` event of `proc-callfun-beforeEnd` is recorded, `fdDwCurrent` is not updated and `funBeforeEnd` is not called.
+- **Migration**: do not use a throwing logger or listener to stop a round (throw from `funAfterStart`, `funDownload` or `funGetCurrent` instead), do not rely on credentials appearing in logs, and keep `fdDwAttime` and `fdDwCurrent` as separate folders without links.
+
 ### Only successfully processed items go into `fdDwCurrent`
 Applies to the release after 1.1.45. It needs `w-data-scheduler` 1.0.77 or later, where one failing item no longer cancels the round.
 

@@ -14,3 +14,10 @@
 - 測試要讓複製失敗:`fs.copyFileSync` 之目標為資料夾即失敗(Windows 為 `EPERM`);但 `wsemi` `fsSyncFolder` 遇「目標是空資料夾、來源是同名檔」會成功,測完全同步失敗須改以替身讓 `fs.createWriteStream` 拋錯。
 - 以另一組依賴實跑下游測試而不寫下游 repo:把下游之 `src`、`test`、`package.json` 複製到本庫暫存夾,以 `module.registerHooks` 把裸名匯入指回下游原套件解析、只把被驗之套件改指本庫;分「現裝」「只升依賴」「依賴＋本庫修後」三組合跑,才分得出紅案是誰造成。
 - 修前紅:以 `git show HEAD:src/WDwdataBuilder.mjs` 取改前原始碼放鏡像根,測試檔用現行版。變異之鏡像根同法(只複製檔案)。
+
+## 3. 紀錄函數與監聽函數之錯誤隔離(2026-11-29)
+
+- 呼叫使用端函數而只包同步 `try`,函數為 `async` 時 reject 逸出成為未處理之 rejection;Node 預設使行程結束。接住時對回傳值用 `Promise.resolve(r).then(undefined, ...)`,且 reject 處理函數內之 `console.log` 本身也要包 `try`,否則又產生一個 rejection。
+- 驗「無未處理之 rejection」:測試內暫時接管行程之 `unhandledRejection` 監聽(移除 mocha 之處理器、事後還原),讓出一個 macrotask 後取結果,並附一案正例(故意丟未接之 reject 要被記到)。使用者視角另以子行程跑,看離開碼。
+- 排程器隔離紀錄函數拋錯之後,「以紀錄函數拋錯造中止情境」之測試失效;「比對未完成而 `msgCancel` 為空」改以主鍵 getter 拋錯(使比對拋錯)加 `console.log` 拋錯造境。升排程器版本時,靠拋錯造情境之測試要先查是否仍成立。
+- 升排程器常連帶升 `wsemi`(共用頂層副本);本庫用到之 `fsSyncFolder`、`fsCopyFile` 之拒收條件隨之改變,升版後要以子行程實跑一次完全同步之特殊配置(巢狀資料夾、含 junction)。

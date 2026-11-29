@@ -1,6 +1,8 @@
 import fs from 'fs'
+import util from 'util'
 import _ from 'lodash-es'
 import w from 'wsemi'
+import corpus from 'wsemi/src/_diagCases.mjs'
 import assert from 'assert'
 import WDwdataBuilder from '../src/WDwdataBuilder.mjs'
 
@@ -178,7 +180,7 @@ describe('syncCurrent', function() {
             funModify: gen('modify'),
             funRemove: gen('remove'),
             funAfterStart: _.get(opt, 'funAfterStart'),
-            funBeforeEnd,
+            funBeforeEnd: _.get(opt, 'funBeforeEnd', funBeforeEnd),
             timeToleranceRemove: _.get(opt, 'timeToleranceRemove', 0),
         }
 
@@ -491,16 +493,22 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), old('m1'), old('m2'), old('s1')]))
     })
 
-    it('比對未完成而msgCancel為空(紀錄與console皆拋錯)時, fdDwCurrent不變', async function() {
+    //本案之造境依賴排程器之已知缺口: 比對階段之catch輸出console時console本身拋錯, msgCancel來不及設定而主階段中止
+    it('比對未完成而msgCancel為空(比對拋錯且console拋錯)時, fdDwCurrent不變', async function() {
         let env = getEnv('noCompare')
         putCurrent(env)
         let snapBefore = snap(env.fdDwCurrent)
-        let srLog = {
-            info: (o) => {
-                if (o.event === 'proc-compare') {
-                    throw new Error('mock srLog.info')
-                }
+        //bad, 主鍵讀取即拋錯, 使比對階段拋錯
+        let bad = { ver: '2', note: 'new-bad' }
+        Object.defineProperty(bad, 'id', {
+            enumerable: true,
+            get: () => {
+                throw new Error('mock getter')
             },
+        })
+        let funDownload = async() => {
+            writeDw(env, [neu('a1'), neu('m1'), neu('m2'), old('s1')])
+            return [bad]
         }
         let consoleLogOri = console.log
         console.log = () => {
@@ -508,7 +516,7 @@ describe('syncCurrent', function() {
         }
         let r = null
         try {
-            r = await run(env, { srLog, useShowLog: true })
+            r = await run(env, { funDownload, useShowLog: true })
         }
         finally {
             console.log = consoleLogOri
@@ -733,6 +741,390 @@ describe('syncCurrent', function() {
         }
         assert.strict.equal(beforeEndErrors(r.msChange).length, 1)
         assert.strict.deepEqual(r.argsBeforeEnd, [])
+    })
+
+    //以下為本庫自己呼叫使用端紀錄函數與change監聽函數之處(搬移之warn), 錯誤皆隔離, 不成為未處理之rejection, 本輪照常完成(sgud/rule R-DW-04)
+
+    //msgSecret, secrets, 拋出之錯誤訊息與其中之憑證, console輸出與紀錄皆不得出現憑證
+    let msgSecret = 'mock failed mongodb://user:p4ssw0rd@host/db token=abc123secret'
+    let secrets = ['p4ssw0rd', 'abc123secret']
+
+    //warnMove, a2缺數據檔之輪所發出之搬移warn紀錄
+    let warnMove = { event: 'move-data-to-current', num: 1, msg: 'data files of some processed items not found, not moved' }
+
+    //assertNoSecret, 輸出內容不含憑證
+    let assertNoSecret = (v) => {
+        let txt = util.inspect(v, { depth: 8, breakLength: Infinity, maxStringLength: Infinity })
+        _.each(secrets, (s) => {
+            assert.ok(!txt.includes(s), `output contains credential ${s}`)
+        })
+    }
+
+    //watchUnhandled, 執行fn期間改由本函數記錄行程之unhandledRejection(暫時移除mocha之處理器)
+    let watchUnhandled = async(fn) => {
+        let listenersOri = process.listeners('unhandledRejection')
+        let reasons = []
+        process.removeAllListeners('unhandledRejection')
+        process.on('unhandledRejection', (reason) => {
+            reasons.push(reason)
+        })
+        try {
+            let r = await fn()
+            //unhandledRejection於微任務清空後判定, 故讓出一個macrotask再取結果
+            await new Promise((resolve) => {
+                setImmediate(resolve)
+            })
+            return { r, reasons }
+        }
+        finally {
+            process.removeAllListeners('unhandledRejection')
+            _.each(listenersOri, (f) => {
+                process.on('unhandledRejection', f)
+            })
+        }
+    }
+
+    //captureConsole, 執行fn期間攔截console.log, funThrow回傳true之輸出另拋錯
+    let captureConsole = async(fn, funThrow = () => false) => {
+        let consoleLogOri = console.log
+        let lines = []
+        console.log = (...args) => {
+            lines.push(args)
+            if (funThrow(args)) {
+                throw new Error('mock console.log')
+            }
+        }
+        try {
+            let r = await fn()
+            return { r, lines }
+        }
+        finally {
+            console.log = consoleLogOri
+        }
+    }
+
+    //runWarn, 執行一輪a2缺數據檔且m2失敗之偵測(觸發搬移之warn), 另回傳console輸出與unhandledRejection
+    let runWarn = async(tag, opt = {}, funThrow) => {
+        let env = getEnv(tag)
+        putCurrent(env)
+        let funDownload = async() => {
+            writeDw(env, [neu('a1'), neu('m1'), neu('m2'), old('s1')]) //a2未寫檔
+            return _.cloneDeep(itemsDw)
+        }
+        let u = await watchUnhandled(() => {
+            return captureConsole(() => {
+                return run(env, { funDownload, failModify: ['m2'], useShowLog: true, ...opt })
+            }, funThrow)
+        })
+        return { ...u.r.r, lines: u.r.lines, reasons: u.reasons }
+    }
+
+    //assertRoundDone, 本輪照常完成: 無unhandledRejection, funBeforeEnd收到本輪結果且fdDwCurrent已依成功項更新
+    let assertRoundDone = (r) => {
+        assert.strict.deepEqual(r.reasons, [])
+        assert.strict.equal(r.argsBeforeEnd.length, 1)
+        assert.strict.deepEqual(r.resEnd.success, { add: ['a1', 'a2'], modify: ['m1'], remove: ['r1', 'r2'] })
+        assert.strict.deepEqual(r.resEnd.msgCancel, '')
+        assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('m1'), old('m2'), old('s1')]))
+    }
+
+    //linesOf, 取出第1引數為txt之console輸出
+    let linesOf = (r, txt) => {
+        return _.filter(r.lines, (v) => {
+            return v[0] === txt
+        })
+    }
+
+    //linesFailed, 取出第1引數以failed結尾之console輸出(本庫與排程器之失效提示)
+    let linesFailed = (r) => {
+        return _.filter(r.lines, (v) => {
+            return _.endsWith(v[0], ' failed')
+        })
+    }
+
+    it('unhandledRejection偵測器之正例: 未接之reject會被記錄', async function() {
+        let u = await watchUnhandled(async() => {
+            Promise.reject(new Error('positive control'))
+        })
+        assert.strict.deepEqual(_.map(u.reasons, 'message'), ['positive control'])
+    })
+
+    //kindsFail, 紀錄函數失效之各種形式
+    let kindsFail = {
+        '同步拋錯': () => {
+            throw new Error(msgSecret)
+        },
+        '回傳被reject之Promise': () => {
+            return Promise.reject(new Error(msgSecret))
+        },
+        '回傳被reject之thenable物件': () => {
+            return {
+                then: (resolve, reject) => {
+                    reject(new Error(msgSecret))
+                },
+            }
+        },
+        '回傳被reject之thenable函數': () => {
+            let f = () => {}
+            f.then = (resolve, reject) => {
+                reject(new Error(msgSecret))
+            }
+            return f
+        },
+    }
+
+    //genSrLogWarnFail, 僅於搬移之warn紀錄依funFail失效之srLog, msMove記錄搬移之warn紀錄
+    let genSrLogWarnFail = (funFail, msMove = []) => {
+        return {
+            warn: (o) => {
+                if (o.event === 'move-data-to-current') {
+                    msMove.push({ ...o })
+                    return funFail()
+                }
+            },
+        }
+    }
+
+    _.each(_.keys(kindsFail), (name, k) => {
+        _.each([true, false], (useShowLog) => {
+            it(`搬移之srLog.warn${name}(useShowLog=${useShowLog})時, 無unhandledRejection且本輪照常完成, console僅輸出固定訊息`, async function() {
+                let msMove = []
+                let srLog = genSrLogWarnFail(kindsFail[name], msMove)
+                let r = await runWarn(`warnFail${k}_${useShowLog}`, { srLog, useShowLog })
+                assertRoundDone(r)
+                assert.strict.deepEqual(msMove, [warnMove])
+                assert.strict.deepEqual(linesFailed(r), useShowLog ? [['srLog.warn failed']] : [])
+                assertNoSecret(r.lines)
+            })
+        })
+    })
+
+    _.each(['同步拋錯', '回傳被reject之Promise'], (name, k) => {
+        it(`搬移之srLog.warn${name}且console輸出固定訊息亦拋錯時, 無unhandledRejection且本輪照常完成`, async function() {
+            let srLog = genSrLogWarnFail(kindsFail[name])
+            let r = await runWarn(`warnConsole${k}`, { srLog }, (args) => {
+                return args[0] === 'srLog.warn failed'
+            })
+            assertRoundDone(r)
+            assert.strict.deepEqual(linesFailed(r), [['srLog.warn failed']])
+        })
+    })
+
+    it('紀錄函數為類別實例之方法且回傳非thenable物件時, 以該實例呼叫, 不輸出失效訊息', async function() {
+        class Logger {
+            constructor() {
+                this.ms = []
+            }
+
+            warn(o) {
+                this.ms.push({ ...o })
+                return this
+            }
+        }
+        let logger = new Logger()
+        let r = await runWarn('warnClass', { srLog: logger })
+        assertRoundDone(r)
+        assert.strict.deepEqual(_.filter(logger.ms, { event: 'move-data-to-current' }), [warnMove])
+        assert.strict.deepEqual(linesFailed(r), [])
+    })
+
+    _.each([{ name: '僅提供info', srLog: { info: () => {} } }, { name: '為null', srLog: null }], (c, k) => {
+        it(`srLog${c.name}時, 不呼叫warn亦不輸出失效訊息`, async function() {
+            let r = await runWarn(`warnNone${k}`, { srLog: c.srLog })
+            assertRoundDone(r)
+            assert.strict.deepEqual(linesFailed(r), [])
+        })
+    })
+
+    //errListener, 監聽函數拋出之錯誤
+    let errListener = new Error(msgSecret)
+
+    //throwOnMove, change監聽函數僅於搬移之warn事件拋出errListener
+    let throwOnMove = (ev) => {
+        ev.on('change', (msg) => {
+            if (msg.event === 'move-data-to-current') {
+                throw errListener
+            }
+        })
+    }
+
+    //genSrLogRec, 記錄warn與error紀錄之srLog
+    let genSrLogRec = () => {
+        let msWarn = []
+        let msError = []
+        let srLog = {
+            warn: (o) => {
+                msWarn.push({ ...o })
+            },
+            error: (o) => {
+                msError.push({ ...o })
+            },
+        }
+        return { srLog, msWarn, msError }
+    }
+
+    //recListener, 取出監聽函數錯誤之紀錄
+    let recListener = (ms) => {
+        return _.filter(ms, { event: 'listener-error' })
+    }
+
+    //recListenerOf, 監聽函數name之錯誤紀錄, 訊息已遮憑證
+    let recListenerOf = (name, msg = msgSecret) => {
+        return { event: 'listener-error', name, msg: w.maskDiagText(msg) }
+    }
+
+    _.each([true, false], (useShowLog) => {
+        it(`change監聽函數於搬移之warn事件拋錯(無error監聽, useShowLog=${useShowLog})時, 仍呼叫srLog.warn並以srLog.error紀錄(遮憑證), 本輪照常完成`, async function() {
+            let { srLog, msWarn, msError } = genSrLogRec()
+            let r = await runWarn(`listener_${useShowLog}`, { srLog, useShowLog, hookEv: throwOnMove })
+            assertRoundDone(r)
+            assert.strict.deepEqual(warnsMove(msWarn), [warnMove])
+            assert.strict.deepEqual(recListener(msError), [recListenerOf('change')])
+            let ls = linesOf(r, 'change listener failed')
+            assert.strict.deepEqual(_.map(ls, (v) => {
+                return v[1].message
+            }), useShowLog ? [w.maskDiagText(msgSecret)] : [])
+            assert.strict.deepEqual(linesFailed(r), ls)
+            assertNoSecret(r.lines)
+            assertNoSecret(msError)
+        })
+    })
+
+    it('change監聽函數拋錯且console輸出該提示亦拋錯時, 仍以srLog.error紀錄, 本輪照常完成', async function() {
+        let { srLog, msWarn, msError } = genSrLogRec()
+        let r = await runWarn('listenerConsole', { srLog, hookEv: throwOnMove }, (args) => {
+            return args[0] === 'change listener failed'
+        })
+        assertRoundDone(r)
+        assert.strict.deepEqual(warnsMove(msWarn), [warnMove])
+        assert.strict.deepEqual(recListener(msError), [recListenerOf('change')])
+    })
+
+    it('change監聽函數拋錯且srLog.error回傳被reject之Promise時, 無unhandledRejection, 本輪照常完成', async function() {
+        let srLog = {
+            error: (o) => {
+                return o.event === 'listener-error' ? Promise.reject(new Error(msgSecret)) : undefined
+            },
+        }
+        let r = await runWarn('listenerRejectLog', { srLog, hookEv: throwOnMove })
+        assertRoundDone(r)
+        assert.strict.deepEqual(_.map(linesFailed(r), 0), ['change listener failed', 'srLog.error failed'])
+        assertNoSecret(r.lines)
+    })
+
+    it('change監聽函數拋錯而srLog未提供error時, 只輸出console提示, 本輪照常完成', async function() {
+        let msWarn = []
+        let srLog = {
+            warn: (o) => {
+                msWarn.push({ ...o })
+            },
+        }
+        let r = await runWarn('listenerNoError', { srLog, hookEv: throwOnMove })
+        assertRoundDone(r)
+        assert.strict.deepEqual(warnsMove(msWarn), [warnMove])
+        assert.strict.deepEqual(_.map(linesFailed(r), 0), ['change listener failed'])
+    })
+
+    it('change監聽函數拋錯而有error監聽函數時, 原錯誤交error監聽函數而不另紀錄, 仍呼叫srLog.warn', async function() {
+        let { srLog, msWarn, msError } = genSrLogRec()
+        let msEvError = []
+        let r = await runWarn('listenerEvError', {
+            srLog,
+            hookEv: (ev) => {
+                ev.on('error', (msg) => {
+                    msEvError.push(msg)
+                })
+                throwOnMove(ev)
+            },
+        })
+        assertRoundDone(r)
+        assert.strict.deepEqual(warnsMove(msWarn), [warnMove])
+        assert.strict.equal(msEvError.length, 1)
+        assert.strict.equal(msEvError[0].fun, 'listener')
+        assert.strict.equal(msEvError[0].name, 'change')
+        assert.ok(msEvError[0].msg === errListener, 'error listener does not receive the thrown value')
+        assert.strict.deepEqual(msEvError[0].args, [{ type: 'warn', ...warnMove }])
+        assert.strict.deepEqual(recListener(msError), [])
+        assert.strict.deepEqual(linesFailed(r), [])
+    })
+
+    it('change監聽函數與error監聽函數皆拋錯時, 兩錯誤皆紀錄(遮憑證), 本輪照常完成', async function() {
+        let { srLog, msWarn, msError } = genSrLogRec()
+        let r = await runWarn('listenerBoth', {
+            srLog,
+            hookEv: (ev) => {
+                ev.on('error', () => {
+                    throw new Error('error listener failed too, password=abc123secret')
+                })
+                throwOnMove(ev)
+            },
+        })
+        assertRoundDone(r)
+        assert.strict.deepEqual(warnsMove(msWarn), [warnMove])
+        assert.strict.deepEqual(recListener(msError), [
+            recListenerOf('change'),
+            recListenerOf('error', 'error listener failed too, password=abc123secret'),
+        ])
+        assert.strict.deepEqual(_.map(linesFailed(r), 0), ['change listener failed', 'error listener failed'])
+        assertNoSecret(r.lines)
+        assertNoSecret(msError)
+    })
+
+    //跨套件規格(診斷輸出與遮罩)D5: wsemi共用語料之wire案經本庫監聽函數錯誤之紀錄呼叫點, 以語料之verify判定
+    //  本庫未宣告任何秘密, 取只依憑證樣式與憑證鍵名之案T07、K09; 本路徑輸出遮罩後之拷貝, 不取要求原物件輸出之案
+    _.each(['T07', 'K09'], (id) => {
+        it(`共用語料${id}經監聽函數錯誤之紀錄: console輸出符合語料期望, srLog.error之msg不含憑證`, async function() {
+            let c = _.find(corpus.cases, { id })
+            assert.ok(c && c.wire, 'corpus wire case must exist')
+            let ctx = corpus.mkCtx({ util: true })
+            let value = c.make(ctx)
+            let { srLog, msError } = genSrLogRec()
+            let r = await runWarn(`corpus_${id}`, {
+                srLog,
+                hookEv: (ev) => {
+                    ev.on('change', (msg) => {
+                        if (msg.event === 'move-data-to-current') {
+                            throw value
+                        }
+                    })
+                },
+            })
+            assertRoundDone(r)
+            let ls = linesOf(r, 'change listener failed')
+            assert.strict.equal(ls.length, 1)
+            assert.strict.equal(corpus.verify(c, ls[0][1], ctx), null)
+            let es = recListener(msError)
+            assert.strict.equal(es.length, 1)
+            if (id === 'T07') {
+                assert.strict.equal(corpus.verify(c, es[0].msg, ctx), null)
+            }
+            assert.ok(_.every(ctx.extra, (s) => {
+                return !es[0].msg.includes(s)
+            }), 'msg must not carry unregistered credential values')
+        })
+    })
+
+    //funsThrow, 使用端階段函數失效之形式, 其錯誤交排程器處理
+    let funsThrow = {
+        '同步拋錯': () => {
+            throw new Error('mock stage')
+        },
+        '回傳被reject之Promise': () => {
+            return Promise.reject(new Error('mock stage'))
+        },
+    }
+    _.each([{ opt: 'funAfterStart', event: 'proc-callfun-afterStart' }, { opt: 'funBeforeEnd', event: 'proc-callfun-beforeEnd' }], (c, k) => {
+        _.each(_.keys(funsThrow), (name, j) => {
+            it(`${c.opt}${name}時, 由排程器紀錄該階段之error事件, 無unhandledRejection`, async function() {
+                let env = getEnv(`stage${k}_${j}`)
+                putCurrent(env)
+                let u = await watchUnhandled(() => {
+                    return run(env, { [c.opt]: funsThrow[name] })
+                })
+                assert.strict.deepEqual(u.reasons, [])
+                assert.strict.deepEqual(_.map(u.r.msError, 'event'), [c.event])
+            })
+        })
     })
 
 })

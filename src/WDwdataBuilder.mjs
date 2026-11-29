@@ -14,6 +14,8 @@ import fsSyncFolder from 'wsemi/src/fsSyncFolder.mjs'
 import fsIsFile from 'wsemi/src/fsIsFile.mjs'
 import fsCopyFile from 'wsemi/src/fsCopyFile.mjs'
 import fsDeleteFile from 'wsemi/src/fsDeleteFile.mjs'
+import evEmit from 'wsemi/src/evEmit.mjs'
+import getErrorMessage from 'wsemi/src/getErrorMessage.mjs'
 import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
 
 
@@ -36,7 +38,7 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  * @param {String} [opt.fdDwCurrent='./_dwCurrent'] 輸入儲存前次數據資料夾字串，僅收處理成功之項(見上方說明)，預設'./_dwCurrent'
  * @param {String} [opt.fdTaskCpActualSrc=`./_taskCpActualSrc`] 輸入任務狀態之來源端完整資料夾字串，預設`./_taskCpActualSrc`
  * @param {String} [opt.fdTaskCpSrc=`./_taskCpSrc`] 輸入任務狀態之來源端資料夾字串，預設`./_taskCpSrc`
- * @param {Object} [opt.srLog=null] 輸入事件紀錄物件，需提供函數info、warn與error，各接收一紀錄物件，供偵測數據變更時紀錄各階段事件，未提供時不進行紀錄，其中warn用於本輪有逐項處理失敗項(事件fail-items-stage-main)與成功項找不到數據檔(事件move-data-to-current)時之紀錄，預設null
+ * @param {Object} [opt.srLog=null] 輸入事件紀錄物件，需提供函數info、warn與error，各接收一紀錄物件，供偵測數據變更時紀錄各階段事件，未提供時不進行紀錄，其中warn用於本輪有逐項處理失敗項(事件fail-items-stage-main)與成功項找不到數據檔(事件move-data-to-current)時之紀錄，紀錄函數同步拋錯或回傳之Promise(含thenable)被reject皆不影響本輪，useShowLog時於console輸出固定訊息srLog.<函數名> failed，預設null
  * @param {Boolean} [opt.useShowLog=true] 輸入是否於偵測過程將錯誤與取消訊息輸出至console布林值，預設true
  * @param {Function} [opt.funDownload=null] 輸入取得下載數據之函數，回傳資料陣列，預設null
  * @param {Function} [opt.funGetCurrent=null] 輸入取得前次數據之函數，回傳資料陣列，預設null
@@ -46,7 +48,7 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  * @param {Function} [opt.funAfterStart=null] 輸入偵測程序剛開始啟動時，需要處理之函數，預設null
  * @param {Function} [opt.funBeforeEnd=null] 輸入偵測程序要結束前，需要處理之函數，接收本輪結果物件{ success: { add, modify, remove }, failed, msgCancel }：success各陣列為處理成功之主鍵值，failed各項為{ id, mode, event, msg }，msgCancel為本輪取消訊息(否則為空字串)；呼叫時fdDwCurrent已依上方說明更新完畢，預設null
  * @param {Number} [opt.timeToleranceRemove=0] 輸入刪除任務之防抖時長，單位ms，預設0，代表不使用
- * @returns {Object} 回傳事件物件，可呼叫函數on監聽change與end事件，end事件之監聽函數接收本輪結果物件(內容同funBeforeEnd所接收者)
+ * @returns {Object} 回傳事件物件，可呼叫函數on監聽change與end事件，end事件之監聽函數接收本輪結果物件(內容同funBeforeEnd所接收者)。監聽函數同步拋錯不影響本輪：有監聽error事件時交其處理，否則以srLog.error紀錄事件listener-error，useShowLog時另輸出至console；async監聽函數之reject不攔截
  * @example
  *
  * import fs from 'fs'
@@ -340,15 +342,58 @@ let WDwdataBuilder = async(opt = {}) => {
         return `${fd}/${fn}`
     }
 
-    //emitWarn, 發出warn之change事件並呼叫srLog.warn, 紀錄通道拋錯不影響結束前階段
-    let emitWarn = (o) => {
+    //warnSrLogFail, 使用端紀錄函數失效時之提示, 固定訊息不回顯原錯誤; console本身拋錯亦不得外拋(本函數亦於Promise之拒絕處理內呼叫)
+    let warnSrLogFail = (level) => {
+        if (useShowLog) {
+            try {
+                console.log(`srLog.${level} failed`)
+            }
+            catch (err) {}
+        }
+    }
+
+    //callSrLog, 有提供函數srLog[level]時呼叫之, 同步拋錯與回傳之Promise(含thenable)被reject皆接住, 不影響結束前階段亦不成為未處理之rejection; 不等待其完成
+    let callSrLog = (level, o) => {
         try {
-            ev.emit('change', { type: 'warn', ...o })
-            if (isfun(get(srLog, 'warn'))) {
-                srLog.warn(o)
+            if (!isfun(get(srLog, level))) {
+                return
+            }
+            let r = srLog[level](o)
+            if (r !== null && (typeof r === 'object' || typeof r === 'function')) {
+                Promise.resolve(r).then(undefined, () => {
+                    warnSrLogFail(level)
+                })
             }
         }
-        catch (err) {}
+        catch (err) {
+            warnSrLogFail(level)
+        }
+    }
+
+    //logListenerError, 紀錄監聽函數拋出之錯誤(err取自evEmit交給funLog之細節, 已由wsemi遮憑證): console(useShowLog)與srLog.error; 不派發change事件, 免拋錯之監聽函數遞迴
+    let logListenerError = (name, err) => {
+        if (useShowLog) {
+            try {
+                console.log(`${name} listener failed`, err)
+            }
+            catch (errConsole) {}
+        }
+        callSrLog('error', { event: 'listener-error', name, msg: getErrorMessage(err) })
+    }
+
+    //reportListenerError, evEmit之funLog: 監聽函數同步拋錯而未監聽error事件(detail.err), 或error監聽函數本身亦拋錯(另有detail.err2)
+    let reportListenerError = (label, safe, detail) => {
+        logListenerError(get(detail, 'event'), get(detail, 'err'))
+        let errOfError = get(detail, 'err2')
+        if (errOfError !== undefined) {
+            logListenerError('error', errOfError)
+        }
+    }
+
+    //emitWarn, 發出warn之change事件並呼叫srLog.warn, 監聽函數與紀錄函數之錯誤各自隔離(作法同w-data-scheduler), 不影響彼此與結束前階段; async監聽函數之reject不攔截
+    let emitWarn = (o) => {
+        evEmit(ev, 'change', [{ type: 'warn', ...o }], { tag: 'w-dwdata-builder', funLog: reportListenerError })
+        callSrLog('warn', o)
     }
 
     //moveItems, 僅將處理成功之項搬入fdDwCurrent: 刪除項移除其數據檔, 新增與變更項以fdDwAttime之數據檔覆蓋

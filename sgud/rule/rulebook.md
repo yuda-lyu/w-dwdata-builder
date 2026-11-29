@@ -21,5 +21,14 @@
 | 條號 | 規則 | 判準 / 對應測試 | 狀態 |
 |---|---|---|---|
 | R-DW-01 | 只讓處理成功之項進 `fdDwCurrent`:①`msgCancel` 非空字串(或未收到結果)時不同步;②完成判定只取正向證據:成功項總數(add+modify+remove)等於比對完成事件之 `numRemove+numAdd+numModify` 時,`fsSyncFolder(fdDwAttime, fdDwCurrent)` 完全同步;比對數未取得即視為未全部成功;③其餘(有失敗或未處理之項)僅逐項搬移成功項,不做資料夾同步,其他檔案維持前次內容(新增失敗者不出現、變更失敗者保留舊版、刪除失敗者不刪) | `test/unit-syncCurrent.test.mjs`(組合 64 格、取消 7 種、中途中止、重試至成功、防抖) | 已做 |
-| R-DW-02 | 逐項搬移以第 1 層之 `<主鍵值>.json` 對應各項:刪除項先刪(`fdDwCurrent`),新增與變更項後複製(`fdDwAttime` → `fdDwCurrent`);主鍵值不能作為單一檔名(`path.basename` 不等於檔名)者不操作;找不到數據檔之成功項不搬,發 1 筆 `warn` 事件 `move-data-to-current`(`num`、固定訊息,不含主鍵值與路徑),紀錄通道拋錯不影響結束前階段;單項複製或刪除錯誤不中止其餘項,末了拋第 1 個錯誤(結束前階段記 `error`,不呼叫使用端 `funBeforeEnd`) | 同上(整批單檔、缺檔、路徑分隔字元、大小寫改名、複製與刪除失敗、warn 通道) | 已做 |
+| R-DW-02 | 逐項搬移以第 1 層之 `<主鍵值>.json` 對應各項:刪除項先刪(`fdDwCurrent`),新增與變更項後複製(`fdDwAttime` → `fdDwCurrent`);主鍵值不能作為單一檔名(`path.basename` 不等於檔名)者不操作;找不到數據檔之成功項不搬,發 1 筆 `warn` 事件 `move-data-to-current`(`num`、固定訊息,不含主鍵值與路徑),紀錄通道與監聽函數之錯誤依 R-DW-04 隔離;單項複製或刪除錯誤不中止其餘項,末了拋第 1 個錯誤(結束前階段記 `error`,不呼叫使用端 `funBeforeEnd`) | 同上(整批單檔、缺檔、路徑分隔字元、大小寫改名、複製與刪除失敗、warn 通道) | 已做 |
 | R-DW-03 | `funBeforeEnd` 以排程器交來之本輪結果呼叫使用端 `funBeforeEnd(結果)`,呼叫時 `fdDwCurrent` 已更新完畢;`end` 事件與其他事件照樣往上傳;不設相容選項(原則 14) | `test/unit-syncCurrent.test.mjs`(結果與時點);`test/unit-srLog.test.mjs`(單項失敗之事件序列與 warn、console) | 已做 |
+
+## 3. 使用端紀錄函數與監聽函數之錯誤隔離
+
+> 需求出處:排程第 709、710 項(排程器端紀錄函數與監聽函數之拋錯隔離),本庫下游配合。依賴:`w-data-scheduler` ≥ 1.0.79。
+> 站點盤點指令:`git grep -nE "srLog|\.emit\(|evEmit|fun(AfterStart|BeforeEnd)Call" -- src`。本庫自己呼叫使用端函數之處只有 `emitWarn`(搬移之 `warn` 事件與紀錄)與使用端階段函數之轉呼叫;其餘函數與 `srLog` 之呼叫由排程器負責。
+
+| 條號 | 規則 | 判準 / 對應測試 | 狀態 |
+|---|---|---|---|
+| R-DW-04 | ①呼叫 `srLog.<level>` 一律經 `callSrLog`:有函數才呼叫,同步拋錯與回傳 thenable 之 reject 皆接住、不等待,`useShowLog` 時以固定訊息 `srLog.<level> failed` 輸出 console(不回顯原錯誤);console 本身拋錯不外拋。②本庫派發 `change` 事件一律經 wsemi `evEmit`:有 `error` 監聽者時原錯誤交其處理;否則 console(`useShowLog`,`<事件名> listener failed`,憑證由 wsemi 遮)與 `srLog.error({ event: 'listener-error', name, msg })`;`error` 監聽函數亦拋錯時兩者皆紀錄;不影響 `srLog.warn` 與結束前階段。③`async` 監聽函數之 reject 不攔截(與排程器、wsemi 一致)。④`funAfterStart`、`funBeforeEnd` 之錯誤不另包,交排程器依階段處理 | `test/unit-syncCurrent.test.mjs` 之紀錄函數失效(四種形式 × `useShowLog`)、console 拋錯、監聽函數拋錯、階段函數失效各案(以暫時接管 `unhandledRejection` 觀察,附正例案);憑證遮罩接線另以 wsemi `_diagCases` 之 T07、K09 驗(跨套件規格〈診斷輸出與遮罩〉D5) | 已做 |
