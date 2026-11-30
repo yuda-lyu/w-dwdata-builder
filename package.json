@@ -1,13 +1,13 @@
 {
   "name": "w-dwdata-builder",
-  "version": "1.1.50",
+  "version": "1.1.51",
   "main": "dist/w-dwdata-builder.umd.js",
   "dependencies": {
-    "w-data-scheduler": "^1.0.81",
-    "wsemi": "^1.9.87"
+    "w-data-scheduler": "^1.0.82",
+    "wsemi": "^1.9.89"
   },
   "devDependencies": {
-    "w-package-tools": "^1.1.32"
+    "w-package-tools": "^1.1.33"
   },
   "scripts": {
     "test": "mocha --parallel \"test/*.test.mjs\" --timeout 180000",
