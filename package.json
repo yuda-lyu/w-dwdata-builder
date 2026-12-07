@@ -1,13 +1,14 @@
 {
   "name": "w-dwdata-builder",
-  "version": "1.1.60",
+  "version": "1.1.61",
+  "description": "比對新舊下載數據並驅動新增、變更與刪除任務之建構器",
   "main": "dist/w-dwdata-builder.umd.js",
   "dependencies": {
-    "w-data-scheduler": "^1.0.91",
-    "wsemi": "^1.9.106"
+    "w-data-scheduler": "^1.0.92",
+    "wsemi": "^1.9.107"
   },
   "devDependencies": {
-    "w-package-tools": "^1.1.36"
+    "w-package-tools": "^1.1.37"
   },
   "scripts": {
     "test": "mocha --parallel \"test/*.test.mjs\" --timeout 180000",
@@ -23,7 +24,14 @@
     "builder",
     "download",
     "data",
-    "nodejs"
+    "nodejs",
+    "incremental-download",
+    "diff",
+    "change-detection",
+    "下載",
+    "增量下載",
+    "數據變更偵測",
+    "任務建構器"
   ],
   "author": "yuda-lyu(semisphere)",
   "license": "MIT"

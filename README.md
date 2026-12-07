@@ -8,8 +8,26 @@ A builder for download data.
 [![npm download](https://img.shields.io/npm/dm/w-dwdata-builder.svg)](https://npmjs.org/package/w-dwdata-builder) 
 [![jsdelivr download](https://img.shields.io/jsdelivr/npm/hm/w-dwdata-builder.svg)](https://www.jsdelivr.com/package/npm/w-dwdata-builder)
 
-## Documentation
-To view documentation or get support, visit [docs](https://yuda-lyu.github.io/w-dwdata-builder/global.html).
+## 定位
+比對新舊下載數據並驅動新增、變更與刪除任務之建構器
+
+## 何時用 / 不適用
+- 適用:定期抓取清單型數據(下載與讀取前次數據由自給之 `funDownload`、`funGetCurrent` 實作,兩者必給),只對新增、變更與刪除之項呼叫 `funAdd`、`funModify`、`funRemove`
+- 適用:某項處理失敗時其餘項照常處理,失敗與未處理之項下輪重試
+- 適用:前次數據以檔案保存於 `fdDwCurrent`(各項為 `<主鍵值>.json`),行程重啟後仍可接續比對
+- 不適用:要現成之來源下載器,FTP/SFTP 檔案請用 w-dwdata-ftp,臺灣中央氣象署地震資料請用 w-dwdata-tweq、w-dwdata-tweqmp 或 w-dwdata-tweqod
+- 不適用:只需比對清單並驅動任務、不需維護 `fdDwCurrent` 數據檔者,請直接用 w-data-scheduler
+- 不適用:HTTP 請求之重試與節制(本套件不發任何請求),可參考 w-dwdata-source
+- 不適用:內建定時器,每次呼叫只執行一輪,週期執行須自行安排
+
+## API 一覽
+<!-- wpt:api:start -->
+
+| 名稱 | 參數 | 說明 |
+| --- | --- | --- |
+| WDwdataBuilder | [opt], [opt.keyId], [opt.fdTagRemove], [opt.fdDwAttime], [opt.fdDwCurrent], [opt.fdTaskCpActualSrc], [opt.fdTaskCpSrc], [opt.srLog], [opt.useShowLog], [opt.funDownload], [opt.funGetCurrent], [opt.funAdd], [opt.funModify], [opt.funRemove], [opt.funAfterStart], [opt.funBeforeEnd], [opt.timeToleranceRemove] | 基於檔案之下載數據變更驅動任務建構器 |
+
+<!-- wpt:api:end -->
 
 ## Installation
 
@@ -192,6 +210,62 @@ ev.on('change', (msg) => {
 // change { event: 'end', msg: 'done' }
 ```
 
+## 用法
+以固定清單取代下載來源,連跑 2 輪.範例會於目前資料夾建立並清空 `_dwAttime`、`_dwCurrent` 等工作資料夾,請於空資料夾執行:
+
+```alias
+import fs from 'fs'
+import w from 'wsemi'
+import WDwdataBuilder from 'w-dwdata-builder/src/WDwdataBuilder.mjs'
+
+let fdDwAttime = './_dwAttime'
+let fdDwCurrent = './_dwCurrent'
+w.fsCleanFolder(fdDwAttime)
+w.fsCleanFolder(fdDwCurrent)
+
+//source, 下載來源之現況(取代真實之下載)
+let source = []
+
+let opt = {
+    fdDwAttime,
+    fdDwCurrent,
+    //funDownload, 各項寫為fdDwAttime/<id>.json並回傳清單
+    funDownload: async() => {
+        w.fsCleanFolder(fdDwAttime)
+        for (let v of source) {
+            fs.writeFileSync(`${fdDwAttime}/${v.id}.json`, JSON.stringify(v), 'utf8')
+        }
+        return source
+    },
+    //funGetCurrent, 讀回前次處理成功之數據
+    funGetCurrent: async() => {
+        return w.fsTreeFolder(fdDwCurrent, { levelLimit: 1 }).map((v) => JSON.parse(fs.readFileSync(v.path, 'utf8')))
+    },
+    funAdd: async(v) => console.log('add', v.id),
+    funModify: async(v) => console.log('modify', v.id),
+    funRemove: async(v) => console.log('remove', v.id),
+}
+
+//run, 執行1輪, 由end事件取得本輪結果
+let run = async(items) => {
+    source = items
+    let ev = await WDwdataBuilder(opt)
+    return new Promise((resolve) => ev.on('end', resolve))
+}
+
+let r1 = await run([{ id: '114115', ml: '5.1' }, { id: '114116', ml: '5.4' }])
+// => add 114115
+// => add 114116
+console.log(JSON.stringify(r1))
+// => {"success":{"add":["114115","114116"],"modify":[],"remove":[]},"failed":[],"msgCancel":""}
+
+let r2 = await run([{ id: '114116', ml: '5.6' }])
+// => remove 114115
+// => modify 114116
+console.log(JSON.stringify(r2))
+// => {"success":{"add":[],"modify":["114116"],"remove":["114115"]},"failed":[],"msgCancel":""}
+```
+
 ## Breaking changes
 
 ### Ids that cannot be a file name are not applied, and `wsemi` 1.9.86
@@ -251,3 +325,6 @@ Before `funBeforeEnd` is called, `fdDwCurrent` is updated from the result of the
     - `funAdd`, `funModify` and `funRemove` must be safe to call again.
     - Do not expect `fdDwCurrent` to equal `fdDwAttime` after every round, and treat an item as done only when it is in `success`.
     - If a file cannot be copied or deleted while applying the successful items, the other items are still applied, then an `error` event of `proc-callfun-beforeEnd` is recorded and `funBeforeEnd` is not called.
+
+## Documentation
+To view documentation or get support, visit [docs](https://yuda-lyu.github.io/w-dwdata-builder/global.html).
