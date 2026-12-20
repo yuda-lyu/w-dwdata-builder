@@ -1,11 +1,11 @@
 {
   "name": "w-dwdata-builder",
-  "version": "1.1.71",
+  "version": "1.1.72",
   "description": "比對新舊下載數據並驅動新增、變更與刪除任務之建構器",
   "main": "dist/w-dwdata-builder.umd.js",
   "dependencies": {
-    "w-data-scheduler": "^1.0.102",
-    "wsemi": "^1.9.119"
+    "w-data-scheduler": "^1.0.103",
+    "wsemi": "^1.9.120"
   },
   "devDependencies": {
     "w-package-tools": "^1.1.41"
