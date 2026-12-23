@@ -34,3 +34,16 @@
 | 條號 | 規則 | 判準 / 對應測試 | 狀態 |
 |---|---|---|---|
 | R-DW-04 | ①呼叫 `srLog.<level>` 一律經 `callSrLog`:有函數才呼叫,同步拋錯與回傳 thenable 之 reject 皆接住、不等待,`useShowLog` 時以固定訊息 `srLog.<level> failed` 輸出 console(不回顯原錯誤);console 本身拋錯不外拋。②本庫派發 `change` 事件一律經 wsemi `evEmit`:有 `error` 監聽者時原錯誤交其處理;否則 console(`useShowLog`,`<事件名> listener failed`,憑證由 wsemi 遮)與 `srLog.error({ event: 'listener-error', name, msg })`;`error` 監聽函數亦拋錯時兩者皆紀錄;不影響 `srLog.warn` 與結束前階段。③`async` 監聽函數之 reject 不攔截(與排程器、wsemi 一致)。④`funAfterStart`、`funBeforeEnd` 之錯誤不另包,交排程器依階段處理 | `test/unit-syncCurrent.test.mjs` 之紀錄函數失效(四種形式 × `useShowLog`)、console 拋錯、監聽函數拋錯、階段函數失效各案(以暫時接管 `unhandledRejection` 觀察,附正例案);憑證遮罩接線另以 wsemi `_diagCases` 之 T07、K09 驗(跨套件規格〈診斷輸出與遮罩〉D5) | 已做 |
+
+## 4. 選項讀取、資料夾關係與建夾(R-OPT-01～03)
+
+> 需求出處:排程第 729 項(工作資料夾相同或互相包含無提示)與跨套件輸入檢測規格(K3 例外之鍵嚴格讀取、V19 訊息)。
+> 站點盤點指令:`git grep -nE "getOptReader\(|rd\.(strict|strictInt|strictPath|read)\(|rd\('|reqFun\('|get\(opt\b" -- src`;2026-12-22 為 18 列:`getOptReader` 1、讀取 17(其中 `reqFun` 之定義 1、呼叫 5),`get(opt` 0。
+
+| 條號 | 規則 | 判準 / 對應測試 | 狀態 |
+|---|---|---|---|
+| R-OPT-01 | 選項一律經 wsemi `getOptReader`(名稱 `'w-dwdata-builder WDwdataBuilder'`;只讀自有屬性、每鍵一次;`opt` 未給或 `null` 為全部未給,非一般物件拒),不得以 `get(opt, …)` 讀。嚴格讀取(給了而無效即 reject,`undefined`、`null` 取預設):`keyId`(非空白字串,預設 `'id'`)、五個資料夾(`strictPath`＋`nonBlank`)、`timeToleranceRemove`(`strictInt`、`min: 0`,預設 0)、`funAfterStart`、`funBeforeEnd`(給了須為函數);`funDownload`、`funGetCurrent`、`funAdd`、`funModify`、`funRemove` 必須。`useShowLog` 無效取 `true`;`srLog` 逐一函數判斷 | `test/unit-opt.test.mjs`(opt 本身、必須之函數、階段函數、`timeToleranceRemove`、`keyId`、資料夾選項、`useShowLog` 與 `srLog`) | 已做 |
+| R-OPT-02 | 次序:全部選項檢測 → 資料夾關係 → 建立資料夾 → 呼叫排程器;檢測不過不得留下任何新建之資料夾。五個資料夾任兩個相同或互相包含即 reject `invalid working folders: they must not be the same or contain one another`,依**實際位置**判定(wsemi `fsIsPathOverlap`,2026-12-22 起;原只比路徑文字而漏判經連結落在其內者),不自寫判定;任一夾之實際位置無從判定(懸空連結、狀態讀取遭拒)即 reject `invalid working folders: they must be paths whose real location can be read`,不得當成沒有重疊;兩訊息皆不帶路徑、無 `code` | `test/unit-opt.test.mjs`〈資料夾相同或互相包含〉(10 組 × 相同、前含後、後含前、經連結落在其內之兩個方向;兩連結指向同一夾;尚不存在而經連結落在其內;五鍵之懸空連結;同一夾之他寫法;名稱前綴相同、兄弟、經連結而實際互不相干者須放行) | 已做 |
+| R-OPT-03 | 本庫建立之四個資料夾(`fdDwAttime`、`fdDwCurrent`、`fdTaskCpActualSrc`、`fdTaskCpSrc`):已可作為資料夾使用(含指向資料夾之連結)者不動;建立不成即 reject `invalid <鍵名>: can not be created or used as a folder`,系統錯誤碼於 `code`、不帶路徑、無其他屬性;已建立者不回收。`fdTagRemove` 由排程器於啟用刪除防抖時建立 | `test/unit-opt.test.mjs`〈資料夾建不起來〉(檔案占位、上層為檔案、EPERM;`lstat` 一時讀不到仍放行,`stat` 讀不到則由 R-OPT-02 拒絕);`〈資料夾選項〉`之既有夾與連結 | 已做 |
+
+- 已知限制(R-OPT-02):只於建構當下判定,之後連結被改指向他處者不在其內;`fdDwAttime` 與 `fdDwCurrent` 一對另由每輪之 `fsSyncFolder` 以實際路徑檢查。

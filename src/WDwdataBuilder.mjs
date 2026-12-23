@@ -1,12 +1,10 @@
 import get from 'lodash-es/get.js'
 import each from 'lodash-es/each.js'
 import size from 'lodash-es/size.js'
-import isestr from 'wsemi/src/isestr.mjs'
-import isp0int from 'wsemi/src/isp0int.mjs'
+import getOptReader from 'wsemi/src/getOptReader.mjs'
 import isbol from 'wsemi/src/isbol.mjs'
 import isfun from 'wsemi/src/isfun.mjs'
 import ispm from 'wsemi/src/ispm.mjs'
-import cdbl from 'wsemi/src/cdbl.mjs'
 import fsIsFolder from 'wsemi/src/fsIsFolder.mjs'
 import fsCreateFolder from 'wsemi/src/fsCreateFolder.mjs'
 import fsSyncFolder from 'wsemi/src/fsSyncFolder.mjs'
@@ -15,6 +13,7 @@ import fsCopyFile from 'wsemi/src/fsCopyFile.mjs'
 import fsDeleteFile from 'wsemi/src/fsDeleteFile.mjs'
 import isFileName from 'wsemi/src/isFileName.mjs'
 import isPathInside from 'wsemi/src/isPathInside.mjs'
+import fsIsPathOverlap from 'wsemi/src/fsIsPathOverlap.mjs'
 import chkFsResult from 'wsemi/src/chkFsResult.mjs'
 import evEmit from 'wsemi/src/evEmit.mjs'
 import getErrorMessage from 'wsemi/src/getErrorMessage.mjs'
@@ -34,8 +33,12 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  * <主鍵值>.json不能作為單一檔名之項亦屬之，且不讀寫刪任何以其組出之路徑：主鍵值帶路徑分隔字元(「/」與「\」)，於Windows另含帶冒號、< > " | ? *或控制字元者(依wsemi之isFileName，按執行平台)。
  * 檔案複製或刪除失敗時其餘項照常搬移，之後於結束前階段記錄error事件(訊息為failed to delete data file from fdDwCurrent或failed to copy data file to fdDwCurrent)，且不呼叫funBeforeEnd
  *
+ * 選項以wsemi之getOptReader讀取(只讀opt之自有屬性)：opt未給或為null視為全部未給，給了而非一般物件即reject。keyId、五個資料夾、timeToleranceRemove、funAfterStart與funBeforeEnd未給(undefined、null)取預設，給了而無效即reject(訊息invalid opt.<鍵名>: must be …)；funDownload、funGetCurrent、funAdd、funModify與funRemove為必須。
+ * 五個資料夾(fdTagRemove、fdDwAttime、fdDwCurrent、fdTaskCpActualSrc、fdTaskCpSrc)須非空白字串，且任兩個不得相同或互相包含，否則reject(invalid working folders: they must not be the same or contain one another)；依實際位置判定(wsemi之fsIsPathOverlap：跟進目錄連結、8.3短名與長路徑前綴，尚不存在者以最長之既存上層推算，Windows不分大小寫)，任一資料夾之實際位置無從判定(懸空連結、無權限等)亦reject(invalid working folders: they must be paths whose real location can be read)。
+ * 上述檢測全部通過後才建立資料夾；本套件建立之四個資料夾(fdTagRemove以外者)建不起來或不是資料夾時reject(invalid <鍵名>: can not be created or used as a folder，系統錯誤碼於code)。
+ *
  * @param {Object} [opt={}] 輸入設定物件，預設{}
- * @param {String} [opt.keyId='keyId'] 輸入各筆數據之主鍵字串，預設'keyId'
+ * @param {String} [opt.keyId='id'] 輸入各筆數據之主鍵字串，須為非空白字串，預設'id'
  * @param {String} [opt.fdTagRemove='./_tagRemove'] 輸入暫存標記為刪除數據資料夾字串，預設'./_tagRemove'
  * @param {String} [opt.fdDwAttime='./_dwAttime'] 輸入儲存下載數據資料夾字串，各項數據存為<主鍵值>.json，預設'./_dwAttime'
  * @param {String} [opt.fdDwCurrent='./_dwCurrent'] 輸入儲存前次數據資料夾字串，僅收處理成功之項(見上方說明)，預設'./_dwCurrent'
@@ -43,14 +46,14 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  * @param {String} [opt.fdTaskCpSrc=`./_taskCpSrc`] 輸入任務狀態之來源端資料夾字串，預設`./_taskCpSrc`
  * @param {Object} [opt.srLog=null] 輸入事件紀錄物件，需提供函數info、warn與error，各接收一紀錄物件，供偵測數據變更時紀錄各階段事件，未提供時不進行紀錄，其中warn用於本輪有逐項處理失敗項(事件fail-items-stage-main)與成功項找不到數據檔(事件move-data-to-current)時之紀錄，紀錄函數同步拋錯或回傳之Promise(含thenable)被reject皆不影響本輪，useShowLog時於console輸出固定訊息srLog.<函數名> failed，預設null
  * @param {Boolean} [opt.useShowLog=true] 輸入是否於偵測過程將錯誤與取消訊息輸出至console布林值，預設true
- * @param {Function} [opt.funDownload=null] 輸入取得下載數據之函數，回傳資料陣列，預設null
- * @param {Function} [opt.funGetCurrent=null] 輸入取得前次數據之函數，回傳資料陣列，預設null
- * @param {Function} [opt.funAdd=null] 輸入當有新資料時，需要連動處理之函數，須可重複執行，預設null
- * @param {Function} [opt.funModify=null] 輸入當有資料需更新時，需要連動處理之函數，須可重複執行，預設null
- * @param {Function} [opt.funRemove=null] 輸入當有資料需刪除時，需要連動處理之函數，須可重複執行，預設null
+ * @param {Function} [opt.funDownload=null] 輸入取得下載數據之函數，回傳資料陣列，為必須，預設null
+ * @param {Function} [opt.funGetCurrent=null] 輸入取得前次數據之函數，回傳資料陣列，為必須，預設null
+ * @param {Function} [opt.funAdd=null] 輸入當有新資料時，需要連動處理之函數，須可重複執行，為必須，預設null
+ * @param {Function} [opt.funModify=null] 輸入當有資料需更新時，需要連動處理之函數，須可重複執行，為必須，預設null
+ * @param {Function} [opt.funRemove=null] 輸入當有資料需刪除時，需要連動處理之函數，須可重複執行，為必須，預設null
  * @param {Function} [opt.funAfterStart=null] 輸入偵測程序剛開始啟動時，需要處理之函數，預設null
  * @param {Function} [opt.funBeforeEnd=null] 輸入偵測程序要結束前，需要處理之函數，接收本輪結果物件{ success: { add, modify, remove }, failed, msgCancel }：success各陣列為處理成功之主鍵值，failed各項為{ id, mode, event, msg }，msgCancel為本輪取消訊息(否則為空字串)；呼叫時fdDwCurrent已依上方說明更新完畢，預設null
- * @param {Number} [opt.timeToleranceRemove=0] 輸入刪除任務之防抖時長，單位ms，預設0，代表不使用
+ * @param {Number|String} [opt.timeToleranceRemove=0] 輸入刪除任務之防抖時長，單位ms，須為非負安全整數(十進位數字字串照收)，預設0，代表不使用
  * @returns {Object} 回傳事件物件，可呼叫函數on監聽change與end事件，end事件之監聽函數接收本輪結果物件(內容同funBeforeEnd所接收者)。監聽函數同步拋錯不影響本輪：有監聽error事件時交其處理，否則以srLog.error紀錄事件listener-error，useShowLog時另輸出至console；async監聽函數之reject不攔截
  * @example
  *
@@ -227,105 +230,97 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  */
 let WDwdataBuilder = async(opt = {}) => {
 
-    //keyId
-    let keyId = get(opt, 'keyId')
-    if (!isestr(keyId)) {
-        keyId = `id`
+    //rd, 讀取選項(wsemi getOptReader: 只讀opt之自有屬性, 每鍵只讀一次; opt未給或為null視為全部未給, 非一般物件即拒絕)
+    //影響比對口徑、寫入目標、刪除時機與呼叫之函數者以嚴格讀取: 給了而無效即拋錯(本函數回傳之Promise reject), 未給(undefined與null)取預設; 全部檢測通過後才建立任何資料夾
+    let rd = getOptReader('w-dwdata-builder WDwdataBuilder', opt)
+
+    //isestrNonBlank
+    let isestrNonBlank = (v) => {
+        return typeof v === 'string' && v.trim() !== ''
     }
+
+    //keyId, 各筆數據之主鍵字串
+    let keyId = rd.strict('keyId', 'id', isestrNonBlank, 'a non-empty string')
 
     //fdTagRemove, 暫存標記為刪除數據資料夾
-    let fdTagRemove = get(opt, 'fdTagRemove')
-    if (!isestr(fdTagRemove)) {
-        fdTagRemove = `./_tagRemove`
-    }
+    let fdTagRemove = rd.strictPath('fdTagRemove', './_tagRemove', { nonBlank: true })
 
     //fdDwAttime
-    let fdDwAttime = get(opt, 'fdDwAttime')
-    if (!isestr(fdDwAttime)) {
-        fdDwAttime = `./_dwAttime`
-    }
-    if (!fsIsFolder(fdDwAttime)) {
-        fsCreateFolder(fdDwAttime)
-    }
+    let fdDwAttime = rd.strictPath('fdDwAttime', './_dwAttime', { nonBlank: true })
 
     //fdDwCurrent
-    let fdDwCurrent = get(opt, 'fdDwCurrent')
-    if (!isestr(fdDwCurrent)) {
-        fdDwCurrent = `./_dwCurrent`
-    }
-    if (!fsIsFolder(fdDwCurrent)) {
-        fsCreateFolder(fdDwCurrent)
-    }
+    let fdDwCurrent = rd.strictPath('fdDwCurrent', './_dwCurrent', { nonBlank: true })
 
     //fdTaskCpActualSrc, 儲存完整任務狀態資料夾
-    let fdTaskCpActualSrc = get(opt, 'fdTaskCpActualSrc')
-    if (!isestr(fdTaskCpActualSrc)) {
-        fdTaskCpActualSrc = `./_taskCpActualSrc`
-    }
-    if (!fsIsFolder(fdTaskCpActualSrc)) {
-        fsCreateFolder(fdTaskCpActualSrc)
-    }
+    let fdTaskCpActualSrc = rd.strictPath('fdTaskCpActualSrc', './_taskCpActualSrc', { nonBlank: true })
 
     //fdTaskCpSrc
-    let fdTaskCpSrc = get(opt, 'fdTaskCpSrc')
-    if (!isestr(fdTaskCpSrc)) {
-        fdTaskCpSrc = `./_taskCpSrc`
-    }
-    if (!fsIsFolder(fdTaskCpSrc)) {
-        fsCreateFolder(fdTaskCpSrc)
+    let fdTaskCpSrc = rd.strictPath('fdTaskCpSrc', './_taskCpSrc', { nonBlank: true })
+
+    //reqFun, 讀取必須之函數
+    let reqFun = (key) => {
+        let fun = rd.strict(key, null, isfun, 'a function')
+        if (fun === null) {
+            throw new Error(`invalid opt.${key}: must be a function`)
+        }
+        return fun
     }
 
-    //srLog
-    let srLog = get(opt, 'srLog', null)
+    //funDownload, funGetCurrent, funAdd, funModify, funRemove, 必須
+    let funDownload = reqFun('funDownload')
+    let funGetCurrent = reqFun('funGetCurrent')
+    let funAdd = reqFun('funAdd')
+    let funModify = reqFun('funModify')
+    let funRemove = reqFun('funRemove')
+
+    //funAfterStartCall, funBeforeEndCall, 給了而非函數即拒絕(不得視為未給而靜默不呼叫)
+    let funAfterStartCall = rd.strict('funAfterStart', null, isfun, 'a function')
+    let funBeforeEndCall = rd.strict('funBeforeEnd', null, isfun, 'a function')
+
+    //timeToleranceRemove, 刪除任務之防抖時長(ms), 0代表不使用; 數字字串照收, 非負整數以外拒絕, 不得靜默變成0(關閉防抖)
+    let timeToleranceRemove = rd.strictInt('timeToleranceRemove', 0, { min: 0 }, 'a non-negative integer')
 
     //useShowLog
-    let useShowLog = get(opt, 'useShowLog')
-    if (!isbol(useShowLog)) {
-        useShowLog = true
+    let useShowLog = rd('useShowLog', true, isbol, 'a boolean', 'true')
+
+    //srLog, 各函數(info、warn、error)逐一判斷, 未提供者不紀錄
+    let srLog = rd.read('srLog')
+
+    //五個工作資料夾任兩個相同或互相包含即拒絕: 全部成功之輪以fdDwAttime完全同步至fdDwCurrent, 位於其內之待刪標記與任務紀錄會被刪除;
+    //依實際位置判定(wsemi之fsIsPathOverlap, 跟進連結; 只比路徑文字者漏判經連結落在其內者), 實際位置無從判定者亦拒絕(不得當成沒有重疊), 固定訊息不帶路徑與原錯誤
+    let isOverlap
+    try {
+        isOverlap = fsIsPathOverlap([fdTagRemove, fdDwAttime, fdDwCurrent, fdTaskCpActualSrc, fdTaskCpSrc])
+    }
+    catch (err) {
+        throw new Error('invalid working folders: they must be paths whose real location can be read')
+    }
+    if (isOverlap) {
+        throw new Error('invalid working folders: they must not be the same or contain one another')
     }
 
-    //funDownload
-    let funDownload = get(opt, 'funDownload')
-    if (!isfun(funDownload)) {
-        throw new Error(`invalid funDownload`)
+    //prepFolder, 本套件負責建立之資料夾: 已可作為資料夾使用(含指向資料夾之連結)者不動, 否則建立; 建立不成即拒絕(固定訊息不帶路徑, 系統錯誤碼設於code), 否則之後每輪才失敗
+    let prepFolder = (fd, name) => {
+        if (fsIsFolder(fd, { followLink: true })) {
+            return
+        }
+        try {
+            chkFsResult(fsCreateFolder(fd), 'failed to create folder')
+        }
+        catch (err) {
+            let e = new Error(`invalid ${name}: can not be created or used as a folder`)
+            if (err.code !== undefined) {
+                e.code = err.code
+            }
+            throw e
+        }
     }
 
-    //funGetCurrent
-    let funGetCurrent = get(opt, 'funGetCurrent')
-    if (!isfun(funGetCurrent)) {
-        throw new Error(`invalid funGetCurrent`)
-    }
-
-    //funAdd
-    let funAdd = get(opt, 'funAdd')
-    if (!isfun(funAdd)) {
-        throw new Error(`invalid funAdd`)
-    }
-
-    //funModify
-    let funModify = get(opt, 'funModify')
-    if (!isfun(funModify)) {
-        throw new Error(`invalid funModify`)
-    }
-
-    //funRemove
-    let funRemove = get(opt, 'funRemove')
-    if (!isfun(funRemove)) {
-        throw new Error(`invalid funRemove`)
-    }
-
-    //funAfterStartCall
-    let funAfterStartCall = get(opt, 'funAfterStart')
-
-    //funBeforeEndCall
-    let funBeforeEndCall = get(opt, 'funBeforeEnd')
-
-    //timeToleranceRemove
-    let timeToleranceRemove = get(opt, 'timeToleranceRemove')
-    if (!isp0int(timeToleranceRemove)) {
-        timeToleranceRemove = 0
-    }
-    timeToleranceRemove = cdbl(timeToleranceRemove)
+    //選項與資料夾關係皆通過後才建立資料夾(fdTagRemove由排程器於啟用刪除防抖時建立)
+    prepFolder(fdDwAttime, 'fdDwAttime')
+    prepFolder(fdDwCurrent, 'fdDwCurrent')
+    prepFolder(fdTaskCpActualSrc, 'fdTaskCpActualSrc')
+    prepFolder(fdTaskCpSrc, 'fdTaskCpSrc')
 
     //ev, 排程器回傳之事件物件
     let ev = null

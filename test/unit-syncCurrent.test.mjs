@@ -859,7 +859,11 @@ describe('syncCurrent', function() {
         }
         let drive = path.parse(process.cwd()).root.slice(0, 2)
         assert.ok(path.resolve(drive) !== path.resolve(`${drive}/`), '工作目錄不得為磁碟根')
-        let env = getEnv('driveOnly')
+        //磁碟機代號即該磁碟機之工作目錄, 其餘資料夾不得位於其內(R-OPT-02), 故各資料夾用絕對路徑, 本案期間改以另一子資料夾為工作目錄
+        let env = _.mapValues(getEnv('driveOnly'), (v) => path.resolve(v))
+        let cwdOri = process.cwd()
+        let fdCwd = `${env.fd}/cwd`
+        w.fsCreateFolder(fdCwd)
         let idAdd = 'zzTestDriveRootAdd'
         let idRem = 'zzTestDriveRootRemove'
         let reRoot = /^[A-Za-z]:[\\/]zzTestDriveRoot/
@@ -876,6 +880,7 @@ describe('syncCurrent', function() {
         let pm = w.genPm()
         let spy = spyFs({ block: (p) => reRoot.test(p) }) //萬一以磁碟根路徑操作, 一律拋錯而不執行
         try {
+            process.chdir(fdCwd)
             let ev = await WDwdataBuilder({
                 fdTagRemove: env.fdTagRemove,
                 fdDwAttime: env.fdDwAttime,
@@ -906,6 +911,7 @@ describe('syncCurrent', function() {
         }
         finally {
             spy.restore()
+            process.chdir(cwdOri)
         }
         assert.ok(!_.some(spy.paths, (p) => reRoot.test(p)), 'drive root path accessed')
         assert.strict.deepEqual(_.map(warnsMove(msChange), 'num'), [2])

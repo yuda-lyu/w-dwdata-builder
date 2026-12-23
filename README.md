@@ -268,6 +268,22 @@ console.log(JSON.stringify(r2))
 
 ## Breaking changes
 
+### Invalid options are rejected, and the working folders must not overlap
+Applies to the release after 1.1.72.
+
+In each case below the returned promise rejects. When an option or the folder layout is rejected, no folder is created.
+
+- **Invalid option values.** `undefined` and `null` still mean "not given".
+    - **Before**: a `keyId` or folder option that was not a non-empty string fell back to its default (a blank string was used as given); a `timeToleranceRemove` that was not a non-negative integer became `0`, which turned the delay off, so data missing from one download was removed at once; `funAfterStart` or `funBeforeEnd` that was not a function was never called.
+    - **After**: the message is `invalid opt.<name>: must be …`. `keyId` must be a non-blank string; each folder option a non-blank string without NUL characters; `timeToleranceRemove` a non-negative safe integer or its decimal string (`'1h'`, `-1`, `1.5`, `'0x10'` and `1e21` are rejected); `funAfterStart` and `funBeforeEnd` functions.
+    - The messages for the required functions changed from `invalid funDownload` (and so on) to `invalid opt.funDownload: must be a function`.
+- **Options are read from a plain object.** `opt` must be a plain object, `undefined` or `null`; arrays, functions and class instances are rejected with `invalid opt: must be a readable object`. Only own properties are read, values inherited through the prototype are ignored.
+- **The five working folders** (`fdTagRemove`, `fdDwAttime`, `fdDwCurrent`, `fdTaskCpActualSrc`, `fdTaskCpSrc`) must not be the same or contain one another: `invalid working folders: they must not be the same or contain one another`. This includes the defaults, and `fdTagRemove` even when `timeToleranceRemove` is `0`. The real locations are compared (directory links, 8.3 names and the `\\?\` prefix are resolved, and a folder that does not exist yet is placed under its nearest existing parent), without regard to case on Windows. If the real location of one of them cannot be read (for example a link whose target is missing), the message is `invalid working folders: they must be paths whose real location can be read`.
+    - **Before**: delete tags or task states kept inside `fdDwCurrent` were deleted when a fully successful round copied `fdDwAttime` onto it.
+- **Folders that cannot be created** (`fdDwAttime`, `fdDwCurrent`, `fdTaskCpActualSrc`, `fdTaskCpSrc`), for example because a file is at that path, are rejected with `invalid <name>: can not be created or used as a folder`; a system error code is on `code`. Folders created before the failing one are kept.
+    - **Before**: construction succeeded for `fdDwAttime` and `fdDwCurrent`, and the rounds failed afterwards.
+- **Migration**: pass `undefined` or `null` for options you do not set, give the delay in milliseconds, and give the five folders separate paths, none inside another.
+
 ### Ids that cannot be a file name are not applied, and `wsemi` 1.9.86
 Applies to the release after 1.1.48. It needs `wsemi` 1.9.86 or later.
 

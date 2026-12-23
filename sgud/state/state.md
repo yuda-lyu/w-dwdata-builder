@@ -10,7 +10,7 @@
   - `README.md:93`(範例)
   - `g.mjs:71`、`g_timer.mjs:225`(根目錄範例)
   - `test/unit-once.test.mjs:80`、`test/unit-srLog.test.mjs:143`、`test/unit-timer.test.mjs:234`
-- 當時之測試(3 檔 14 案)全綠;同批測試以舊寫法對 wsemi 1.9.80 執行為 10 案紅、4 案綠。現行案數見第 2 節。
+- 當時之測試(3 檔 14 案)全綠;同批測試以舊寫法對 wsemi 1.9.80 執行為 10 案紅、4 案綠。現行案數見第 4 節。
 - 已知缺口:無。測試用之 `fdDwCurrent` 只含檔案、無子資料夾,故既有測試無法分辨「第 1 層」與「窮舉」,此為使用端回呼之用法,非 `src` 行為。
 
 ## 2. 只讓處理成功之項進 `fdDwCurrent`(R-DW-01～03)
@@ -23,7 +23,6 @@
 - 已知限制:
   - 有失敗或未處理項之輪,未按 `<主鍵值>.json` 存放之數據(整批單檔、主鍵值不能作為單一檔名、子資料夾)不更新 `fdDwCurrent`,下輪全部重新處理(至少一次語意,不遺失)。
   - 檔名不分大小寫之檔案系統上,僅大小寫不同之兩主鍵共用同一數據檔(下載端本即互相覆寫)。
-  - JSDoc 之 `opt.keyId` 寫「預設 `'keyId'`」,實作之預設為 `'id'`(本輪前即如此,未改)。
 
 ## 3. 紀錄函數與監聽函數之錯誤隔離(R-DW-04)
 
@@ -34,17 +33,26 @@
 - 已知限制:
   - `async` 監聽函數之 reject 不攔截(同排程器)。
   - 非原生 Promise 之 thenable 由使用端之 `funAfterStart`、`funBeforeEnd` 回傳時,本庫不等待(沿用 `ispm` 之判定,本輪未改)。
-  - `fdDwAttime` 與 `fdDwCurrent` 相同或互相包含、或 `fdDwAttime` 含連結者,全部成功之輪之完全同步被 `wsemi` 拒收,記 `proc-callfun-beforeEnd` 之 `error`。
+  - `fdDwAttime` 含連結者,或 `fdDwAttime` 與 `fdDwCurrent` 經連結實際相同或互相包含者(建構當下即重疊者於建構時即拒,第 5 節),全部成功之輪之完全同步被 `wsemi` 拒收,記 `proc-callfun-beforeEnd` 之 `error`。
   - 「比對未完成而 `msgCancel` 為空」之測試造境依賴排程器之 console 拋錯缺口(比對階段之 catch 中 `console.log` 拋錯);排程器補掉該缺口時此案須改造境。
 
 ## 4. 檔名、路徑判定與結果轉錯改用 `wsemi`(R-DW-05)
 
-- 2026-11-29 完成,未提交、未發布;`wsemi` ^1.9.86(`w-data-scheduler` 仍 1.0.79)。
+- 2026-11-29 完成,版本 1.1.72 已含。
 - 實作:`src/WDwdataBuilder.mjs` 之 `getFpItem`(`isFileName`＋`isPathInside`)、`moveItems`(`chkFsResult`、固定訊息、來源與目標皆判);本庫自寫之名稱、路徑判定已無(盤點指令見規則帳本第 2 節)。
 - README〈Breaking changes〉與 JSDoc 已載明行為改變(含 `wsemi` 1.9.86 帶來之任務紀錄、掛載點型連結、硬連結之改變)。
-- 測試:`npm test`(4 檔 82 案:`unit-syncCurrent` 66、`unit-srLog` 14、`unit-once` 1、`unit-timer` 1);`unit-syncCurrent` 有 3 案只於 Windows 執行(資料流、磁碟機代號、標記寫不入),非 Windows 為 pending。
+- 測試:`npm test`(5 檔 302 案:`unit-opt` 220、`unit-syncCurrent` 66、`unit-srLog` 14、`unit-once` 1、`unit-timer` 1);`unit-syncCurrent` 有 3 案、`unit-opt` 有 1 案只於 Windows 執行(資料流、磁碟機代號、標記寫不入),非 Windows 為 pending。
 - 已知限制:
   - 主鍵值不合者不另列本輪結果之 `failed`(仍在 `success`,只不搬移並計入 `warn`);是否改列 `failed` 待裁示。
   - `fdDwCurrent` 為目錄連結時,全部成功之輪之完全同步不刪除已移除項之檔(本輪前即如此)。
-  - `wsemi` 1.9.86 起,任務紀錄檔損毀時各項每輪列 `failed`,須由使用端移除該檔;任務狀態資料夾不可用時本輪於開始階段中止,`end` 結果之 `msgCancel` 為空(排程器行為)。
-  - 四個資料夾之 `fsCreateFolder` 回傳未檢查(本輪前即如此)。
+  - `wsemi` 1.9.86 起,任務紀錄檔損毀時各項每輪列 `failed`,須由使用端移除該檔;任務紀錄檔之位置為資料夾等而不可用時本輪於開始階段中止,`end` 結果之 `msgCancel` 為空(排程器行為)。
+
+## 5. 選項讀取、資料夾關係與建夾(R-OPT-01～03)
+
+- 2026-12-22 完成(bd1057),晚於 1.1.72;`wsemi` ^1.9.121、`w-data-scheduler` ^1.0.103。
+- 實作:`src/WDwdataBuilder.mjs` 之選項讀取段(`getOptReader`)、資料夾關係檢測、`prepFolder`;測試 `test/unit-opt.test.mjs`。
+- README〈Breaking changes〉與 JSDoc 已載明行為改變。
+- 已知限制:
+  - 五個資料夾之重疊只於建構當下依實際位置判定(wsemi `fsIsPathOverlap`),之後連結被改指向他處者不在其內(規則帳本 R-OPT-02)。
+  - 建夾中途失敗時,已建立之資料夾不回收。
+  - `fdTagRemove` 由排程器建立;安裝之 `w-data-scheduler` 1.0.103 不檢查其結果。
