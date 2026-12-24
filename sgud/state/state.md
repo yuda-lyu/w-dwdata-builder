@@ -34,14 +34,15 @@
   - `async` 監聽函數之 reject 不攔截(同排程器)。
   - 非原生 Promise 之 thenable 由使用端之 `funAfterStart`、`funBeforeEnd` 回傳時,本庫不等待(沿用 `ispm` 之判定,本輪未改)。
   - `fdDwAttime` 含連結者,或 `fdDwAttime` 與 `fdDwCurrent` 經連結實際相同或互相包含者(建構當下即重疊者於建構時即拒,第 5 節),全部成功之輪之完全同步被 `wsemi` 拒收,記 `proc-callfun-beforeEnd` 之 `error`。
-  - 「比對未完成而 `msgCancel` 為空」之測試造境依賴排程器之 console 拋錯缺口(比對階段之 catch 中 `console.log` 拋錯);排程器補掉該缺口時此案須改造境。
 
 ## 4. 檔名、路徑判定與結果轉錯改用 `wsemi`(R-DW-05)
 
 - 2026-11-29 完成,版本 1.1.72 已含。
 - 實作:`src/WDwdataBuilder.mjs` 之 `getFpItem`(`isFileName`＋`isPathInside`)、`moveItems`(`chkFsResult`、固定訊息、來源與目標皆判);本庫自寫之名稱、路徑判定已無(盤點指令見規則帳本第 2 節)。
 - README〈Breaking changes〉與 JSDoc 已載明行為改變(含 `wsemi` 1.9.86 帶來之任務紀錄、掛載點型連結、硬連結之改變)。
-- 測試:`npm test`(5 檔 302 案:`unit-opt` 220、`unit-syncCurrent` 66、`unit-srLog` 14、`unit-once` 1、`unit-timer` 1);`unit-syncCurrent` 有 3 案、`unit-opt` 有 1 案只於 Windows 執行(資料流、磁碟機代號、標記寫不入),非 Windows 為 pending。
+- 測試:`npm test`(5 檔 326 案:`unit-opt` 244、`unit-syncCurrent` 66、`unit-srLog` 14、`unit-once` 1、`unit-timer` 1);`unit-syncCurrent` 有 3 案、`unit-opt` 有 1 案只於 Windows 執行(資料流、磁碟機代號、標記寫不入),非 Windows 為 pending。
+  - 2026-12-24:`unit-timer` 改為逐輪收集事件、移除完全無差異之輪後比對 8 輪,階段切換與觸發錯開半個間隔;`unit-syncCurrent` 之「比對拋錯且 console 拋錯」案不再斷言 `msgCancel` 之文字。兩檔對 `w-data-scheduler` 1.0.104 與晚於 1.0.104 之版本皆全綠,與發布先後無關。
+  - 測試期望已與 `w-data-scheduler` 新版(晚於 1.0.104)核對:該版之 `error` 事件多帶原錯誤之 `code`;`unit-srLog` 以完整相等比對之錯誤皆無代碼,期望值照舊不含 `code`,兩版皆全綠。
 - 已知限制:
   - 主鍵值不合者不另列本輪結果之 `failed`(仍在 `success`,只不搬移並計入 `warn`);是否改列 `failed` 待裁示。
   - `fdDwCurrent` 為目錄連結時,全部成功之輪之完全同步不刪除已移除項之檔(本輪前即如此)。
@@ -55,4 +56,5 @@
 - 已知限制:
   - 五個資料夾之重疊只於建構當下依實際位置判定(wsemi `fsIsPathOverlap`),之後連結被改指向他處者不在其內(規則帳本 R-OPT-02)。
   - 建夾中途失敗時,已建立之資料夾不回收。
-  - `fdTagRemove` 由排程器建立;安裝之 `w-data-scheduler` 1.0.103 不檢查其結果。
+  - `fdTagRemove` 由排程器建立;`w-data-scheduler` 1.0.103 不檢查其結果(1.0.104 起於建構時拒絕)。
+  - 晚於 1.0.104 之 `w-data-scheduler`:同一行程內使用同一組任務紀錄資料夾之後到一輪取消而不呼叫任何使用端函數;使用端函數永不完成者其後各輪皆取消;不同行程不偵測(README〈Breaking changes〉已載)。

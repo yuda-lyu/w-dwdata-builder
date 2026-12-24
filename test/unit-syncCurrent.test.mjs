@@ -494,8 +494,8 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), old('m1'), old('m2'), old('s1')]))
     })
 
-    //本案之造境依賴排程器之已知缺口: 比對階段之catch輸出console時console本身拋錯, msgCancel來不及設定而主階段中止
-    it('比對未完成而msgCancel為空(比對拋錯且console拋錯)時, fdDwCurrent不變', async function() {
+    //比對未完成之輪不得搬移任何項, 不論排程器如何表示該輪之結束: w-data-scheduler 1.0.104以前於比對階段輸出console拋錯時msgCancel為空, 其後之版本隔離console而msgCancel為取消訊息, 故不斷言msgCancel
+    it('比對拋錯且console拋錯時, fdDwCurrent不變', async function() {
         let env = getEnv('noCompare')
         putCurrent(env)
         let snapBefore = snap(env.fdDwCurrent)
@@ -522,11 +522,8 @@ describe('syncCurrent', function() {
         finally {
             console.log = consoleLogOri
         }
-        assert.strict.deepEqual(r.resEnd, {
-            success: { add: [], modify: [], remove: [] },
-            failed: [],
-            msgCancel: '',
-        })
+        assert.strict.deepEqual(r.resEnd.success, { add: [], modify: [], remove: [] })
+        assert.strict.deepEqual(r.resEnd.failed, [])
         assert.strict.deepEqual(r.snapCur, snapBefore)
     })
 

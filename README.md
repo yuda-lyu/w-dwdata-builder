@@ -268,6 +268,18 @@ console.log(JSON.stringify(r2))
 
 ## Breaking changes
 
+### Rounds are shorter with a delete delay, and overlapping rounds are canceled
+Applies to the release after 1.1.73. It needs the release of `w-data-scheduler` after 1.0.104; its [Breaking changes](https://github.com/yuda-lyu/w-data-scheduler#breaking-changes) apply to this package as well.
+
+- **`timeToleranceRemove > 0`**
+    - **Before**: every round took about one more second.
+    - **After**: the check of expired delete tags runs right after the main stage, so a round ends sooner. If you start the next round when the previous one ends, there are more rounds in the same time.
+- **`error` events and `srLog.error` records** also have `code` when the original error has a string code, for example `ENOSPC`.
+- **Overlapping rounds**: a round that starts while another round of the same process uses the same `fdTaskCpActualSrc` or `fdTaskCpSrc` is canceled. None of your functions is called, and `msgCancel` is `another round is running with the same task record folders`.
+    - **Before**: both rounds ran, and the same item could be processed twice.
+    - A function of yours that never finishes keeps its round open, so the later rounds in that process are canceled. Rounds in different processes are not detected.
+- **Migration**: allow the extra `code` field if you compare whole event objects, and give your functions their own time limit.
+
 ### Invalid options are rejected, and the working folders must not overlap
 Applies to the release after 1.1.72.
 
