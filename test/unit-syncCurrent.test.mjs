@@ -1282,8 +1282,11 @@ describe('syncCurrent', function() {
         let env = getEnv('syncErr')
         putCurrent(env)
         let createWriteStreamOri = fs.createWriteStream
+        let num = 0
         fs.createWriteStream = (fp, ...args) => {
-            if (_.endsWith(String(fp).replaceAll('\\', '/'), 'syncErr/dwCurrent/a1.json')) {
+            //a1.json本身或其同層之暫存檔(fsSyncFolder先寫暫存檔再就位)
+            if (String(fp).replaceAll('\\', '/').includes('syncErr/dwCurrent/a1.json')) {
+                num++
                 throw Object.assign(new Error('mock createWriteStream'), { code: 'EPERM' })
             }
             return createWriteStreamOri(fp, ...args)
@@ -1295,6 +1298,7 @@ describe('syncCurrent', function() {
         finally {
             fs.createWriteStream = createWriteStreamOri
         }
+        assert.ok(num > 0, 'the injection is not reached')
         assert.strict.equal(beforeEndErrors(r.msChange).length, 1)
         assert.strict.deepEqual(r.argsBeforeEnd, [])
     })
