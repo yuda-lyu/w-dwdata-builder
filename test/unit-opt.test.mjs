@@ -640,11 +640,11 @@ describe('opt', function() {
 
         _.each(keysFdMade, (k) => {
 
-            it(`${k}之位置被檔案占用時reject固定訊息(無code、無其他屬性), 不建立事件流程, 檔案保留`, async function() {
+            it(`${k}之位置被檔案占用時reject固定訊息(code為ENOTDIR、無其他屬性), 不建立事件流程, 檔案保留`, async function() {
                 let fd = getCase(`busy-${k}`)
                 fs.writeFileSync(path.join(fd, 'occupied'), 'x', 'utf8')
                 let { err, n } = await catchBuild(fd, { [k]: './occupied' })
-                assert.strict.deepEqual([err.message, err.code, Object.keys(err), err.cause], [msgFolder(k), undefined, [], undefined])
+                assert.strict.deepEqual([err.message, err.code, Object.keys(err), err.cause], [msgFolder(k), 'ENOTDIR', ['code'], undefined])
                 await w.delay(100)
                 assert.strict.equal(n, 0)
                 assert.strict.deepEqual(fs.readFileSync(path.join(fd, 'occupied'), 'utf8'), 'x')

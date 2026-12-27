@@ -8,7 +8,7 @@ import ispm from 'wsemi/src/ispm.mjs'
 import fsIsFolder from 'wsemi/src/fsIsFolder.mjs'
 import fsCreateFolder from 'wsemi/src/fsCreateFolder.mjs'
 import fsSyncFolder from 'wsemi/src/fsSyncFolder.mjs'
-import fsIsFile from 'wsemi/src/fsIsFile.mjs'
+import fsGetEntryKind from 'wsemi/src/fsGetEntryKind.mjs'
 import fsCopyFile from 'wsemi/src/fsCopyFile.mjs'
 import fsDeleteFile from 'wsemi/src/fsDeleteFile.mjs'
 import isFileName from 'wsemi/src/isFileName.mjs'
@@ -27,11 +27,11 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  *
  * funAdd、funModify、funRemove逐項呼叫，任一項失敗(拋錯或reject)僅該項失敗，其餘項照常處理。結束前依本輪結果(即funBeforeEnd所接收者)更新fdDwCurrent，只讓處理成功之項進入，使處理失敗與未處理之項下輪仍比對出差異而重試：
  * (1) 本輪取消(msgCancel有值，例如funAfterStart、funDownload、funGetCurrent或比對拋錯、無數據、無差異)時不同步；
- * (2) 比對出之項全部處理成功時，將fdDwAttime完全同步至fdDwCurrent；
+ * (2) 比對出之項全部處理成功時，將fdDwAttime完全同步至fdDwCurrent；fdDwAttime須只含本輪之項，由funDownload於寫入前自行清空(如下例之fsCleanFolder)，本套件不清空：留有前次檔案者，已移除之項會隨整夾同步回到fdDwCurrent，其後每輪重複判為刪除，再次出現時判為無差異而不重建；
  * (3) 有處理失敗或未處理之項時，僅逐項搬移處理成功之項：新增與變更項以fdDwAttime/<主鍵值>.json覆蓋fdDwCurrent內同名檔，刪除項移除fdDwCurrent/<主鍵值>.json，其餘檔案維持前次內容。
  * 故各項數據須各自存為第1層之<主鍵值>.json且該檔僅含該項。處理成功而找不到數據檔之項不搬移，下輪依funGetCurrent比對結果再處理，並發出1筆warn事件move-data-to-current(欄位num為項數)。
  * <主鍵值>.json不能作為單一檔名之項亦屬之，且不讀寫刪任何以其組出之路徑：主鍵值帶路徑分隔字元(「/」與「\」)，於Windows另含帶冒號、< > " | ? *或控制字元者(依wsemi之isFileName，按執行平台)。
- * 檔案複製或刪除失敗時其餘項照常搬移，之後於結束前階段記錄error事件(訊息為failed to delete data file from fdDwCurrent或failed to copy data file to fdDwCurrent)，且不呼叫funBeforeEnd
+ * 檔案複製或刪除失敗時其餘項照常搬移，之後於結束前階段記錄error事件(訊息為failed to delete data file from fdDwCurrent或failed to copy data file to fdDwCurrent)，且不呼叫funBeforeEnd。未能更新之項於fdDwCurrent維持前次內容：前次數據由fdDwCurrent讀回者，下輪再比對出同一差異而處理；由他處(如使用端資料庫)提供者因使用端函數已成功而比對不出差異，至該項再有變更並處理成功之輪，或下一次有差異且全部處理成功之輪((2)之完全同步)才補回。逐項搬移時數據檔之狀態讀不到者(如無權限、被占用)同此，不視為找不到數據檔而不計入num；例外：主鍵值過長而使<主鍵值>.json之名稱或路徑超過檔案系統上限者，不可能有數據檔，屬找不到數據檔而計入num
  *
  * 選項以wsemi之getOptReader讀取(只讀opt之自有屬性)：opt未給或為null視為全部未給，給了而非一般物件即reject。keyId、五個資料夾、timeToleranceRemove、funAfterStart與funBeforeEnd未給(undefined、null)取預設，給了而無效即reject(訊息invalid opt.<鍵名>: must be …)；funDownload、funGetCurrent、funAdd、funModify與funRemove為必須。
  * 五個資料夾(fdTagRemove、fdDwAttime、fdDwCurrent、fdTaskCpActualSrc、fdTaskCpSrc)須非空白字串，且任兩個不得相同或互相包含，否則reject(invalid working folders: they must not be the same or contain one another)；依實際位置判定(wsemi之fsIsPathOverlap：跟進目錄連結、8.3短名與長路徑前綴，尚不存在者以最長之既存上層推算，Windows不分大小寫)，任一資料夾之實際位置無從判定(懸空連結、無權限等)亦reject(invalid working folders: they must be paths whose real location can be read)。
@@ -53,7 +53,7 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  * @param {Function} [opt.funRemove=null] 輸入當有資料需刪除時，需要連動處理之函數，須可重複執行，為必須，預設null
  * @param {Function} [opt.funAfterStart=null] 輸入偵測程序剛開始啟動時，需要處理之函數，預設null
  * @param {Function} [opt.funBeforeEnd=null] 輸入偵測程序要結束前，需要處理之函數，接收本輪結果物件{ success: { add, modify, remove }, failed, msgCancel }：success各陣列為處理成功之主鍵值，failed各項為{ id, mode, event, msg }，msgCancel為本輪取消訊息(否則為空字串)；呼叫時fdDwCurrent已依上方說明更新完畢，預設null
- * @param {Number|String} [opt.timeToleranceRemove=0] 輸入刪除任務之防抖時長，單位ms，須為非負安全整數(十進位數字字串照收)，預設0，代表不使用
+ * @param {Number|String} [opt.timeToleranceRemove=0] 輸入刪除任務之防抖時長，單位ms，須為非負安全整數(十進位數字字串照收)，預設0，代表不使用；只延後移除排程器之觸發任務紀錄(fdTaskCpSrc)，不延後刪除本身：偵測到缺漏之當輪即呼叫funRemove，刪除須延後確認者不適用(見w-data-scheduler README之〈何時用 / 不適用〉)
  * @returns {Object} 回傳事件物件，可呼叫函數on監聽change與end事件，end事件之監聽函數接收本輪結果物件(內容同funBeforeEnd所接收者)。監聽函數同步拋錯不影響本輪：有監聽error事件時交其處理，否則以srLog.error紀錄事件listener-error，useShowLog時另輸出至console；async監聽函數之reject不攔截
  * @example
  *
@@ -407,37 +407,54 @@ let WDwdataBuilder = async(opt = {}) => {
         //errMove, 第1個搬移錯誤, 單項錯誤不中止其餘項之搬移
         let errMove = null
 
-        //keepError, 結果物件r失敗時以固定訊息msg轉為Error(系統錯誤碼於code), 只留第1個
+        //keepError, 結果物件r成功時回傳其success; 失敗時以固定訊息msg轉為Error(系統錯誤碼於code), 只留第1個, 回傳null
         let keepError = (r, msg) => {
             try {
-                chkFsResult(r, msg)
+                return chkFsResult(r, msg)
             }
             catch (err) {
                 if (errMove === null) {
                     errMove = err
                 }
+                return null
             }
         }
+
+        //isItemFile, 數據檔fp是否存在; 不存在(含檔案以外之種類, 與主鍵值組不出路徑之空字串)者計入numNoFile; 狀態讀不到(權限、占用等)者不得當成不存在, 以msg記為該項之失敗;
+        //例外: 名稱或路徑超過檔案系統上限(ENAMETOOLONG)者不可能有數據檔, 重試亦不會改變, 視為不存在; 主鍵值來自使用端數據, 當成讀不到會使一個主鍵令其後每一輪皆失敗
+        let isItemFile = (fp, msg) => {
+            let kind = 'none'
+            if (fp !== '') {
+                let r = fsGetEntryKind(fp)
+                if (get(r, 'error.code') !== 'ENAMETOOLONG') {
+                    kind = keepError(r, msg)
+                }
+            }
+            if (kind !== null && kind !== 'file') {
+                numNoFile++
+            }
+            return kind === 'file'
+        }
+
+        //msgDelete, msgCopy, 刪除項與新增、變更項失敗之固定訊息(不帶路徑)
+        let msgDelete = 'failed to delete data file from fdDwCurrent'
+        let msgCopy = 'failed to copy data file to fdDwCurrent'
 
         //remove, 須先刪除再複製
         each(success.remove, (id) => {
             let fp = getFpItem(fdDwCurrent, id)
-            if (!fsIsFile(fp)) {
-                numNoFile++
-                return
+            if (isItemFile(fp, msgDelete)) {
+                keepError(fsDeleteFile(fp), msgDelete)
             }
-            keepError(fsDeleteFile(fp), 'failed to delete data file from fdDwCurrent')
         })
 
         //add, modify
         each([...success.add, ...success.modify], (id) => {
-            let fpSrc = getFpItem(fdDwAttime, id)
             let fpTar = getFpItem(fdDwCurrent, id)
-            if (fpTar === '' || !fsIsFile(fpSrc)) {
-                numNoFile++
-                return
+            let fpSrc = fpTar === '' ? '' : getFpItem(fdDwAttime, id) //來源與目標兩路徑皆須合
+            if (isItemFile(fpSrc, msgCopy)) {
+                keepError(fsCopyFile(fpSrc, fpTar), msgCopy)
             }
-            keepError(fsCopyFile(fpSrc, fpTar), 'failed to copy data file to fdDwCurrent')
         })
 
         //check

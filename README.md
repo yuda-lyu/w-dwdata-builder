@@ -17,6 +17,7 @@ A builder for download data.
 - 適用:前次數據以檔案保存於 `fdDwCurrent`(各項為 `<主鍵值>.json`),行程重啟後仍可接續比對
 - 不適用:要現成之來源下載器,FTP/SFTP 檔案請用 w-dwdata-ftp,臺灣中央氣象署地震資料請用 w-dwdata-tweq、w-dwdata-tweqmp 或 w-dwdata-tweqod
 - 不適用:只需比對清單並驅動任務、不需維護 `fdDwCurrent` 數據檔者,請直接用 w-data-scheduler
+- 不適用:刪除須延後確認者(`funRemove` 於偵測到缺漏之當輪即呼叫;`timeToleranceRemove` 只延後移除觸發任務紀錄,說明見 w-data-scheduler)
 - 不適用:HTTP 請求之重試與節制(本套件不發任何請求),可參考 w-dwdata-source
 - 不適用:內建定時器,每次呼叫只執行一輪,週期執行須自行安排
 
@@ -268,6 +269,24 @@ console.log(JSON.stringify(r2))
 
 ## Breaking changes
 
+### A file at the path of a working folder has the code `ENOTDIR`
+Applies to the release after 1.1.74, with `wsemi` 1.9.128.
+
+- **Folders that cannot be created**: when a file is at the path of `fdDwAttime`, `fdDwCurrent`, `fdTaskCpActualSrc` or `fdTaskCpSrc`, the error `invalid <name>: can not be created or used as a folder` now has the `code` `ENOTDIR`. Before, it had no `code`. The message is unchanged.
+- **Folders whose state cannot be read** (for example no permission)
+    - `fdTaskCpActualSrc` and `fdTaskCpSrc`: the returned promise is rejected with the message above and the system error code. Before, the round went on as if the folder were missing.
+    - `fdDwCurrent`, in a round that processes every item successfully: `fdDwCurrent` stays unchanged, an `error` event of `proc-callfun-beforeEnd` with the system error code is recorded, and `funBeforeEnd` is not called. Before, the data files were copied without deleting those of the removed items, and the round ended normally.
+- **Migration**: compare the message or the `code`, not the absence of a `code`.
+
+### A data file whose state cannot be read is reported as a failure
+Applies to the release after 1.1.74. It concerns rounds in which some items failed or were not processed, where the successful items are applied to `fdDwCurrent` one by one.
+
+- **Before**: when the system could not tell the state of the data file of an item (for example no permission, or the file is in use), the file was taken as missing. The item was only counted by the `warn` event `move-data-to-current`, and the round ended normally.
+- **After**: the item is handled like one whose file cannot be deleted or copied, and it is not counted in `num`. The other items are applied; then an `error` event of `proc-callfun-beforeEnd` is recorded with `failed to delete data file from fdDwCurrent` or `failed to copy data file to fdDwCurrent` (the system error code is in `code`), and `funBeforeEnd` is not called.
+    - `fdDwCurrent` keeps the previous content of that item. When `funGetCurrent` reads `fdDwCurrent`, the next round finds the same difference and processes the item again. When the previous data comes from elsewhere, such as your own database, the next round finds no difference for that item, because `funAdd`, `funModify` or `funRemove` has already succeeded; that item in `fdDwCurrent` is then corrected by the next round in which the item changes again and is processed successfully, or by the next round that finds a difference and processes every item successfully, which makes `fdDwCurrent` an exact copy of `fdDwAttime`.
+    - A data file that really does not exist is counted by the `warn` event as before. This includes a key that makes the name or the path of its data file longer than the file system allows: such a file can not exist, so it is not taken as a file that can not be read, and `funBeforeEnd` is called.
+- **Migration**: nothing to change. Use the `end` event for work that has to run after every round, because `funBeforeEnd` is not called in such a round.
+
 ### Rounds are shorter with a delete delay, and overlapping rounds are canceled
 Applies to the release after 1.1.73. It needs the release of `w-data-scheduler` after 1.0.104; its [Breaking changes](https://github.com/yuda-lyu/w-data-scheduler#breaking-changes) apply to this package as well.
 
@@ -350,6 +369,7 @@ Before `funBeforeEnd` is called, `fdDwCurrent` is updated from the result of the
 
 - **Migration**:
     - Store the data of each item as its own file `<id>.json` (`<id>` is the value of `keyId`) at the first level of `fdDwAttime`, containing only that item, as in the example above. In a round with failed or unprocessed items, a successful item without such a file (or whose id contains a path separator) is not applied; the `warn` event `move-data-to-current` reports how many (`num`), and the next round compares them again. With other layouts, such as all items in one file, `fdDwCurrent` is only updated in a round where every item succeeded.
+    - Empty `fdDwAttime` in `funDownload` before writing, as in the example above; this package does not empty it. A file left from an earlier round is copied to `fdDwCurrent` with the rest after a fully successful round, so an item that is gone is found as removed again in every round, and is not built again when it comes back.
     - `funAdd`, `funModify` and `funRemove` must be safe to call again.
     - Do not expect `fdDwCurrent` to equal `fdDwAttime` after every round, and treat an item as done only when it is in `success`.
     - If a file cannot be copied or deleted while applying the successful items, the other items are still applied, then an `error` event of `proc-callfun-beforeEnd` is recorded and `funBeforeEnd` is not called.

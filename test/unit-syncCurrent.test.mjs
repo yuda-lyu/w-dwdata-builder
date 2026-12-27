@@ -1,6 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import util from 'util'
+import { createRequire } from 'module'
 import _ from 'lodash-es'
 import w from 'wsemi'
 import corpus from 'wsemi/src/_diagCases.mjs'
@@ -1022,6 +1023,259 @@ describe('syncCurrent', function() {
         assert.strict.equal(txt.length, 1)
         assert.ok(txt[0].includes(`code: 'EPERM'`), 'error code not kept')
         assert.strict.deepEqual(r.argsBeforeEnd, [])
+    })
+
+    //以下為逐項搬移時數據檔之狀態讀不到(sgud/rule R-DW-06): 不得當成找不到數據檔而計入warn, 該項記為失敗, 其餘項照常, 本輪以固定訊息失敗而不呼叫funBeforeEnd, 下一輪補做
+
+    //withStateFail, 執行fun期間, 對檔案fp取狀態(lstatSync)之第1次(always為true者每次)拋出系統錯誤code; 回傳fun之結果與發生次數
+    let withStateFail = async(fps, code, fun, always = false) => {
+        let lstatOri = fs.lstatSync
+        let nums = _.map(fps, () => 0)
+        let targets = _.map(fps, (fp) => path.resolve(fp))
+        fs.lstatSync = (...args) => {
+            let i = targets.indexOf(path.resolve(String(args[0])))
+            if (i >= 0) {
+                nums[i]++
+                if (always || nums[i] === 1) {
+                    throw Object.assign(new Error(`${code}: mock, lstat '${args[0]}'`), { code })
+                }
+            }
+            return lstatOri(...args)
+        }
+        try {
+            return { r: await fun(), nums }
+        }
+        finally {
+            fs.lstatSync = lstatOri
+        }
+    }
+
+    //msgDelete, msgCopy, 刪除項與新增、變更項之固定訊息
+    let msgDelete = 'failed to delete data file from fdDwCurrent'
+    let msgCopy = 'failed to copy data file to fdDwCurrent'
+
+    //unreads, 各站點: 讀不到之檔, 該輪後fdDwCurrent之內容(其餘項已搬移), 固定訊息
+    let unreads = [
+        {
+            name: '刪除項(fdDwCurrent)',
+            tag: 'unreadRemove',
+            fp: (env) => `${env.fdDwCurrent}/r1.json`,
+            files: [neu('a1'), neu('a2'), neu('m1'), old('m2'), old('r1'), old('s1')], //r1未刪
+            msg: msgDelete,
+        },
+        {
+            name: '變更項(fdDwAttime)',
+            tag: 'unreadModify',
+            fp: (env) => `${env.fdDwAttime}/m1.json`,
+            files: [neu('a1'), neu('a2'), old('m1'), old('m2'), old('s1')], //m1維持前次內容
+            msg: msgCopy,
+        },
+        {
+            name: '新增項(fdDwAttime)',
+            tag: 'unreadAdd',
+            fp: (env) => `${env.fdDwAttime}/a1.json`,
+            files: [neu('a2'), neu('m1'), old('m2'), old('s1')], //a1未進入
+            msg: msgCopy,
+        },
+    ]
+    _.each(unreads, (c) => {
+        _.each(['EPERM', 'EBUSY'], (code) => {
+            it(`逐項搬移之${c.name}讀不到狀態(${code})時, 不計入找不到數據檔之warn, 該項維持前次, 其餘照常, 以固定訊息失敗; 下一輪補做`, async function() {
+                let env = getEnv(`${c.tag}-${code}`)
+                putCurrent(env)
+                let { r, nums } = await withStateFail([c.fp(env)], code, () => run(env, { failModify: ['m2'] }))
+                assert.strict.deepEqual(nums, [1])
+                assert.strict.deepEqual(r.snapCur, toFiles(c.files))
+                assert.strict.deepEqual(warnsMove(r.msWarn), [])
+                assert.strict.deepEqual(_.map(beforeEndErrors(r.msChange), (v) => [v.msg, v.code]), [[c.msg, code]])
+                assert.strict.deepEqual(_.map(_.filter(r.msError, { event: 'proc-callfun-beforeEnd' }), 'msg'), [c.msg])
+                assert.strict.deepEqual(r.argsBeforeEnd, [])
+
+                //下一輪仍有失敗項而走逐項搬移: 讀得到者補做
+                r = await run(env, { failModify: ['m2'] })
+                assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('a2'), neu('m1'), old('m2'), old('s1')]))
+                assert.strict.deepEqual([beforeEndErrors(r.msChange), warnsMove(r.msWarn), r.argsBeforeEnd.length], [[], [], 1])
+            })
+        })
+    })
+
+    it('逐項搬移時同輪有找不到數據檔與讀不到狀態者, 前者計入warn之num, 後者以第1個(刪除)錯誤失敗', async function() {
+        let env = getEnv('unreadMix')
+        putCurrent(env)
+        let funDownload = async() => {
+            w.fsCleanFolder(env.fdDwAttime)
+            _.each([neu('a1'), neu('m1'), neu('m2')], (v) => {
+                writeItem(env.fdDwAttime, v) //a2不寫數據檔
+            })
+            fs.writeFileSync(`${env.fdDwAttime}/s1.json`, txtSame, 'utf8')
+            return _.cloneDeep(itemsDw)
+        }
+        let { r } = await withStateFail([`${env.fdDwCurrent}/r1.json`, `${env.fdDwAttime}/a1.json`], 'EPERM', () => run(env, { funDownload, failModify: ['m2'] }), true)
+        assert.strict.deepEqual(r.snapCur, toFiles([neu('m1'), old('m2'), old('r1'), old('s1')]))
+        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [1])
+        assert.strict.deepEqual(_.map(beforeEndErrors(r.msChange), 'msg'), [msgDelete])
+        assert.strict.deepEqual(r.resEnd.success, { add: ['a1', 'a2'], modify: ['m1'], remove: ['r1', 'r2'] })
+    })
+
+    it('對照: 數據檔不存在(ENOENT、ENOTDIR)或為資料夾者, 照舊計入找不到數據檔之warn, 不視為失敗', async function() {
+        for (let code of ['ENOENT', 'ENOTDIR']) {
+            let env = getEnv(`unreadNone-${code}`)
+            putCurrent(env)
+            let { r, nums } = await withStateFail([`${env.fdDwCurrent}/r1.json`, `${env.fdDwAttime}/a1.json`], code, () => run(env, { failModify: ['m2'] }))
+            assert.strict.deepEqual(nums, [1, 1])
+            assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [2])
+            assert.strict.deepEqual([beforeEndErrors(r.msChange), r.argsBeforeEnd.length], [[], 1])
+        }
+        let env = getEnv('unreadFolder')
+        putCurrent(env)
+        let r = await run(env, {
+            failModify: ['m2'],
+            hook: {
+                add: async(v) => {
+                    if (v.id === 'a1') {
+                        fs.unlinkSync(`${env.fdDwAttime}/a1.json`)
+                        fs.mkdirSync(`${env.fdDwAttime}/a1.json`)
+                    }
+                },
+            },
+        })
+        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [1])
+        assert.strict.deepEqual([beforeEndErrors(r.msChange), r.argsBeforeEnd.length], [[], 1])
+    })
+
+    //withNameLimit, 執行fun期間, 模擬單一名稱上限為255位元組之檔案系統(Linux與macOS): 逾限之路徑一律拋出ENAMETOOLONG; 回傳fun之結果與發生次數
+    let withNameLimit = async(fun) => {
+        let oris = {}
+        let num = 0
+        _.each(['lstatSync', 'statSync', 'openSync', 'readFileSync', 'writeFileSync', 'copyFileSync', 'renameSync', 'unlinkSync', 'rmSync'], (name) => {
+            let ori = fs[name]
+            oris[name] = ori
+            fs[name] = (...args) => {
+                let fps = _.includes(['copyFileSync', 'renameSync'], name) ? args.slice(0, 2) : args.slice(0, 1)
+                if (_.some(fps, (v) => _.isString(v) && Buffer.byteLength(path.basename(v)) > 255)) {
+                    num++
+                    throw Object.assign(new Error(`ENAMETOOLONG: mock, ${name}`), { code: 'ENAMETOOLONG' })
+                }
+                return ori.apply(fs, args)
+            }
+        })
+        try {
+            return { r: await fun(), num }
+        }
+        finally {
+            Object.assign(fs, oris)
+        }
+    }
+
+    //longs, 名稱過長之主鍵: 真檔案系統(33000字元, 逾Windows完整路徑上限32767字元與其他平台之名稱上限), 與模擬名稱上限(90個中文字為270位元組, 而字元數未逾255)
+    let longs = [
+        {
+            name: '真檔案系統, 路徑逾上限',
+            tag: 'longReal',
+            idAdd: 'L'.repeat(33000),
+            idRemove: 'R'.repeat(33000),
+            wrap: async(fun) => ({ r: await fun(), num: null }),
+        },
+        {
+            name: '模擬單一名稱上限255位元組',
+            tag: 'long255',
+            idAdd: '長'.repeat(90),
+            idRemove: '刪'.repeat(90),
+            wrap: withNameLimit,
+        },
+    ]
+    _.each(longs, (c) => {
+        it(`逐項搬移時主鍵過長(${c.name})者, 計入找不到數據檔之warn而不視為失敗, funBeforeEnd每輪照常被呼叫, 其餘項照常搬移`, async function() {
+            let env = getEnv(c.tag)
+            putCurrent(env)
+
+            //前提: 該路徑之狀態為名稱過長而讀不到; 過長之主鍵值不輸出於訊息
+            let code = ''
+            await c.wrap(async() => {
+                try {
+                    fs.lstatSync(`${env.fdDwAttime}/${c.idAdd}.json`)
+                }
+                catch (err) {
+                    code = err.code
+                }
+            })
+            assert.strict.equal(code, 'ENAMETOOLONG')
+
+            //新增項與刪除項各有一過長之主鍵, 皆無數據檔; m2失敗而走逐項搬移
+            let funDownload = async() => {
+                w.fsCleanFolder(env.fdDwAttime)
+                _.each(itemsDw, (v) => {
+                    writeItem(env.fdDwAttime, v)
+                })
+                return [..._.cloneDeep(itemsDw), neu(c.idAdd)]
+            }
+            let funGetCurrent = async() => [...readItems(env.fdDwCurrent), old(c.idRemove)]
+            for (let i of [1, 2]) {
+                let { r, num } = await c.wrap(() => run(env, { funDownload, funGetCurrent, failModify: ['m2'] }))
+                assert.ok(num === null || num > 0, `round ${i}: the limit is not reached`)
+                assert.ok(_.includes(r.resEnd.success.add, c.idAdd) && _.includes(r.resEnd.success.remove, c.idRemove), `round ${i}: both keys are processed`)
+                assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('a2'), neu('m1'), old('m2'), old('s1')]))
+                assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [2])
+                assert.strict.deepEqual(_.map(beforeEndErrors(r.msChange), 'msg'), [])
+                assert.strict.equal(r.argsBeforeEnd.length, 1)
+            }
+        })
+    })
+
+    //verWsemi, 已安裝之wsemi版本; 1.9.128起fsSyncFolder於目標資料夾之狀態讀不到時改為失敗, 較舊版本視為目標不存在而整份複製, 不刪已移除項之檔且不報錯
+    let verWsemi = createRequire(import.meta.url)('wsemi/package.json').version
+    let cmpVer = w.strCompareForVersion(verWsemi, '1.9.128')
+    let isSyncStrict = cmpVer !== null && cmpVer >= 0
+    _.each([['一次', false], ['每次', true]], ([nameTimes, always]) => {
+        it(`全部成功之輪而fdDwCurrent之狀態${nameTimes}讀不到時, 記錄於結束前階段且不呼叫funBeforeEnd, fdDwCurrent不變, 下一輪補做(限wsemi 1.9.128起: 較舊版本之fsSyncFolder不報錯而留下已移除項之檔, 故略過)`, async function() {
+            if (!isSyncStrict) {
+                this.skip()
+            }
+            for (let code of ['EPERM', 'EBUSY']) {
+                let env = getEnv(`syncUnread-${always ? 'all' : 'once'}-${code}`)
+                putCurrent(env)
+                let snapBefore = snap(env.fdDwCurrent)
+
+                //自結束前階段開始起, 令fdDwCurrent本身之取狀態失敗
+                let lstatOri = fs.lstatSync
+                let fdTar = path.resolve(env.fdDwCurrent)
+                let armed = false
+                let num = 0
+                fs.lstatSync = (...args) => {
+                    if (armed && path.resolve(String(args[0])) === fdTar) {
+                        num++
+                        if (always || num === 1) {
+                            throw Object.assign(new Error(`${code}: mock, lstat`), { code })
+                        }
+                    }
+                    return lstatOri(...args)
+                }
+                let r = null
+                try {
+                    r = await run(env, {
+                        hookEv: (ev) => {
+                            ev.on('change', (msg) => {
+                                if (msg.event === 'proc-callfun-beforeEnd' && msg.msg === 'start...') {
+                                    armed = true
+                                }
+                            })
+                        },
+                    })
+                }
+                finally {
+                    fs.lstatSync = lstatOri
+                }
+                assert.ok(num > 0, 'the injection is not reached')
+                assert.strict.equal(beforeEndErrors(r.msChange).length, 1, code)
+                assert.strict.deepEqual(r.argsBeforeEnd, [], code)
+                assert.strict.deepEqual(r.snapCur, snapBefore, code)
+
+                //下一輪讀得到者補做
+                r = await run(env)
+                assert.strict.deepEqual(r.snapCur, { ...toFiles(itemsDw), 's1.json': txtSame }, code)
+                assert.strict.deepEqual([beforeEndErrors(r.msChange), r.argsBeforeEnd.length], [[], 1], code)
+            }
+        })
     })
 
     it('全部成功而完全同步失敗時, 錯誤記錄於結束前階段且不呼叫funBeforeEnd', async function() {
