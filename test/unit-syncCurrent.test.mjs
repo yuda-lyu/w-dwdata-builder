@@ -313,6 +313,7 @@ describe('syncCurrent', function() {
                 { id: 'a1', mode: 'add', event: 'proc-add-callfun-add', msg: 'funAdd failed' },
             ],
             msgCancel: '',
+            compare: { numRemove: 2, numAdd: 2, numModify: 2, numSame: 1 },
         }
         assert.strict.deepEqual(r.argsBeforeEnd, [[rr]])
         assert.strict.deepEqual(r.resEnd, rr)
@@ -326,6 +327,7 @@ describe('syncCurrent', function() {
             success: { add: ['a1', 'a2'], modify: ['m1', 'm2'], remove: ['r1', 'r2'] },
             failed: [],
             msgCancel: '',
+            compare: { numRemove: 2, numAdd: 2, numModify: 2, numSame: 1 },
         }
         assert.strict.deepEqual(r.argsBeforeEnd, [[rr]])
         assert.strict.deepEqual(r.snapAtBeforeEnd, r.snapCur)
@@ -410,6 +412,7 @@ describe('syncCurrent', function() {
         {
             name: '無差異(fdDwAttime另有檔案且相同項之檔案文字不同)',
             msgCancel: 'no difference',
+            compare: { numRemove: 0, numAdd: 0, numModify: 0, numSame: 5 }, //比對已完成
             opt: (env) => {
                 return {
                     funDownload: async() => {
@@ -434,6 +437,7 @@ describe('syncCurrent', function() {
                 success: { add: [], modify: [], remove: [] },
                 failed: [],
                 msgCancel: c.msgCancel,
+                compare: _.get(c, 'compare', null), //本輪未完成比對者為null
             }]])
         })
     })
@@ -491,6 +495,7 @@ describe('syncCurrent', function() {
             success: { add: ['a1'], modify: [], remove: ['r1', 'r2'] },
             failed: [],
             msgCancel: '',
+            compare: { numRemove: 2, numAdd: 3, numModify: 2, numSame: 1 },
         })
         assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), old('m1'), old('m2'), old('s1')]))
     })
@@ -721,7 +726,7 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [seps.length * 2])
     })
 
-    //以下為<主鍵值>.json之檔名與路徑判定(sgud/rule R-DW-05): isFileName(依執行平台之規則)與isPathInside, 不合者不讀寫刪任何以其組出之路徑
+    //以下為<主鍵值>.json之檔名與路徑判定(sgud/rule R-DW-05): isFileName(各平台皆用Windows之規則並拒保留裝置名)與isPathInside, 不合者不讀寫刪任何以其組出之路徑
 
     //spyFs, 暫時包裝fs之各路徑函數並記錄傳入之字串, 目標路徑經block判定者拋錯而不執行
     let spyFs = ({ block = () => false } = {}) => {
@@ -747,7 +752,7 @@ describe('syncCurrent', function() {
         }
     }
 
-    //withPlatform, 暫時以指定值取代process.platform(isFileName於呼叫時依此決定平台規則), 結束後還原
+    //withPlatform, 暫時以指定值取代process.platform(isFileName未給platform時於呼叫當下依此決定規則), 結束後還原
     let withPlatform = async(platform, f) => {
         let desc = Object.getOwnPropertyDescriptor(process, 'platform')
         Object.defineProperty(process, 'platform', { ...desc, value: platform })
@@ -759,7 +764,7 @@ describe('syncCurrent', function() {
         }
     }
 
-    //chsWin, Windows檔名不允許之字元與冒號; chsSep, 各平台皆拒收之路徑分隔字元
+    //chsWin, Windows檔名不允許之字元與冒號; chsSep, 路徑分隔字元; 兩者於各平台皆拒收
     let chsWin = ['<', '>', ':', '"', '|', '?', '*', '\u0001', '\u001f']
     let chsSep = ['/', '\\']
 
@@ -812,51 +817,105 @@ describe('syncCurrent', function() {
         assert.strict.equal(r.argsBeforeEnd.length, 1)
     }
 
-    it('Windows平台: 主鍵值帶冒號、< > " | ? *、控制字元或路徑分隔字元之項不讀寫刪其數據檔路徑, 本輪不取消且他項照常', async function() {
-        let o = await runNames('namesWin', 'win32')
-        chkRoundNames(o)
-        _.each(o.chs, (c, i) => {
-            let tag = JSON.stringify(c)
-            assert.ok(!o.accessed('dwAttime', o.idsAdd[i]), `add ${tag}`)
-            assert.ok(!o.accessed('dwAttime', o.idsMod[i]), `modify attime ${tag}`)
-            assert.ok(!o.accessed('dwCurrent', o.idsMod[i]), `modify current ${tag}`)
-            assert.ok(!o.accessed('dwCurrent', o.idsRem[i]), `remove ${tag}`)
-        })
-    })
+    //同一份數據於各平台之結果須相同, 故以兩種平台值各跑一次
+    _.each(['win32', 'linux'], (platform) => {
 
-    it('非Windows平台(注入): 僅路徑分隔字元拒收, 冒號、< > " | ? *與控制字元照常作為檔名', async function() {
-        let o = await runNames('namesPosix', 'linux')
-        chkRoundNames(o)
-        _.each(o.chs, (c, i) => {
-            let tag = JSON.stringify(c)
-            let used = !_.includes(chsSep, c)
-            assert.strict.equal(o.accessed('dwAttime', o.idsAdd[i]), used, `add ${tag}`)
-            assert.strict.equal(o.accessed('dwAttime', o.idsMod[i]), used, `modify ${tag}`)
-            assert.strict.equal(o.accessed('dwCurrent', o.idsRem[i]), used, `remove ${tag}`)
-        })
-    })
-
-    it('Windows平台: 保留裝置名依預設規則照常作為檔名(不另拒)', async function() {
-        let env = getEnv('namesDevice')
-        let spy = spyFs()
-        let r = null
-        try {
-            r = await withPlatform('win32', () => {
-                return run(env, {
-                    download: [neu('a1'), neu('aFail')],
-                    funGetCurrent: async() => {
-                        return [old('nul')] //只列為刪除項且不建檔
-                    },
-                    failAdd: ['aFail'],
-                })
+        it(`平台為${platform}: 主鍵值帶冒號、< > " | ? *、控制字元或路徑分隔字元之項不讀寫刪其數據檔路徑, 本輪不取消且他項照常`, async function() {
+            let o = await runNames(`names-${platform}`, platform)
+            chkRoundNames(o)
+            _.each(o.chs, (c, i) => {
+                let tag = JSON.stringify(c)
+                assert.ok(!o.accessed('dwAttime', o.idsAdd[i]), `add ${tag}`)
+                assert.ok(!o.accessed('dwAttime', o.idsMod[i]), `modify attime ${tag}`)
+                assert.ok(!o.accessed('dwCurrent', o.idsMod[i]), `modify current ${tag}`)
+                assert.ok(!o.accessed('dwCurrent', o.idsRem[i]), `remove ${tag}`)
             })
+        })
+
+        it(`平台為${platform}: 主鍵值為Windows之保留裝置名者同樣不讀寫刪其數據檔路徑`, async function() {
+            let env = getEnv(`namesDevice-${platform}`)
+            let spy = spyFs()
+            let r = null
+            try {
+                r = await withPlatform(platform, () => {
+                    return run(env, {
+                        download: [neu('a1'), neu('CON'), neu('aFail')],
+                        funDownload: async() => {
+                            w.fsCleanFolder(env.fdDwAttime)
+                            writeItem(env.fdDwAttime, neu('a1'))
+                            return [neu('a1'), neu('CON'), neu('aFail')]
+                        },
+                        funGetCurrent: async() => {
+                            return [old('nul')] //只列為刪除項且不建檔
+                        },
+                        failAdd: ['aFail'],
+                    })
+                })
+            }
+            finally {
+                spy.restore()
+            }
+            assert.ok(!_.some(spy.paths, (p) => p.endsWith('/nul.json') || p.endsWith('/CON.json')), 'device name accessed')
+            assert.strict.deepEqual(r.resEnd.success, { add: ['a1', 'CON'], modify: [], remove: ['nul'] })
+            assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [2])
+            assert.strict.deepEqual(r.snapCur, toFiles([neu('a1')]))
+        })
+
+    })
+
+    //以下為階段函數回傳thenable(非原生Promise)者(JSDoc: 皆等待其完成)
+
+    //later, 於ms毫秒後以f之結果完成之thenable物件
+    let later = (f) => {
+        return {
+            then: (resolve, reject) => {
+                setTimeout(() => {
+                    try {
+                        resolve(f())
+                    }
+                    catch (err) {
+                        reject(err)
+                    }
+                }, 30)
+            },
         }
-        finally {
-            spy.restore()
-        }
-        assert.ok(_.some(spy.paths, (p) => p.endsWith('dwCurrent/nul.json')), 'device name rejected')
-        assert.strict.deepEqual(r.resEnd.success.remove, ['nul'])
-        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [1])
+    }
+
+    it('funAfterStart與funBeforeEnd回傳thenable時, 等待其完成才進下一階段', async function() {
+        let env = getEnv('thenable')
+        putCurrent(env)
+        let order = []
+        let r = await run(env, {
+            funAfterStart: () => later(() => order.push('afterStart done')),
+            funBeforeEnd: () => later(() => order.push('beforeEnd done')),
+            hookEv: (ev) => {
+                ev.on('change', (m) => {
+                    if (m.event === 'proc-callfun-download' && m.msg === 'start...') {
+                        order.push('download')
+                    }
+                    if (m.event === 'end') {
+                        order.push('end')
+                    }
+                })
+            },
+        })
+        assert.strict.equal(r.resEnd.msgCancel, '')
+        assert.strict.deepEqual(order, ['afterStart done', 'download', 'beforeEnd done', 'end'])
+    })
+
+    it('funAfterStart回傳之thenable被reject時本輪取消, funBeforeEnd回傳者被reject時記為該階段之error', async function() {
+        let env = getEnv('thenableReject')
+        putCurrent(env)
+        let snapBefore = snap(env.fdDwCurrent)
+        let bad = () => later(() => {
+            throw new Error('mock thenable')
+        })
+        let r1 = await run(env, { funAfterStart: bad })
+        assert.strict.equal(r1.resEnd.msgCancel, 'error at proc-callfun-afterStart')
+        assert.strict.deepEqual(r1.snapCur, snapBefore)
+        let r2 = await run(env, { funBeforeEnd: bad })
+        assert.strict.equal(beforeEndErrors(r2.msChange).length, 1)
+        assert.strict.deepEqual(r2.snapCur, { ...toFiles(itemsDw), 's1.json': txtSame }) //契約: 呼叫funBeforeEnd時fdDwCurrent已更新完畢
     })
 
     it('一般主鍵值(含空白、非ASCII、符號、數字、「.」與「..」)之數據檔照常搬移與刪除', async function() {

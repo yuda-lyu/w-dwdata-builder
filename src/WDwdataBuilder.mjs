@@ -5,7 +5,6 @@ import getOptReader from 'wsemi/src/getOptReader.mjs'
 import isbol from 'wsemi/src/isbol.mjs'
 import isestr from 'wsemi/src/isestr.mjs'
 import isfun from 'wsemi/src/isfun.mjs'
-import ispm from 'wsemi/src/ispm.mjs'
 import fsIsFolder from 'wsemi/src/fsIsFolder.mjs'
 import fsCreateFolder from 'wsemi/src/fsCreateFolder.mjs'
 import fsSyncFolder from 'wsemi/src/fsSyncFolder.mjs'
@@ -31,7 +30,7 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  * (2) 比對出之項全部處理成功時，將fdDwAttime完全同步至fdDwCurrent；fdDwAttime須只含本輪之項，由funDownload於寫入前自行清空(如下例之fsCleanFolder)，本套件不清空：留有前次檔案者，已移除之項會隨整夾同步回到fdDwCurrent，其後每輪重複判為刪除，再次出現時判為無差異而不重建；
  * (3) 有處理失敗或未處理之項時，僅逐項搬移處理成功之項：新增與變更項以fdDwAttime/<主鍵值>.json覆蓋fdDwCurrent內同名檔，刪除項移除fdDwCurrent/<主鍵值>.json，其餘檔案維持前次內容。
  * 故各項數據須各自存為第1層之<主鍵值>.json且該檔僅含該項。處理成功而找不到數據檔之項不搬移，下輪依funGetCurrent比對結果再處理，並發出1筆warn事件move-data-to-current(欄位num為項數)。
- * <主鍵值>.json不能作為單一檔名之項亦屬之，且不讀寫刪任何以其組出之路徑：主鍵值帶路徑分隔字元(「/」與「\」)，於Windows另含帶冒號、< > " | ? *或控制字元者(依wsemi之isFileName，按執行平台)。
+ * <主鍵值>.json不能作為單一檔名之項亦屬之，且不讀寫刪任何以其組出之路徑：主鍵值帶路徑分隔字元(「/」與「\」)、冒號、< > " | ? *或控制字元者，或為Windows之保留裝置名(如nul、con)者(依wsemi之isFileName，各平台皆用Windows之規則)。
  * 逐項覆蓋與完全同步皆先寫fdDwCurrent內之暫存檔(名稱以.tmp結尾)再改名就位，不留寫到一半之數據檔；fdDwCurrent內該項之數據檔為連結者不經連結寫入其指向，該項屬複製失敗；被其他程式開著者(Windows)重試後仍不能改名亦同。行程中途被終止時可能留下暫存檔，於下一次完全同步移除，故funGetCurrent須只讀.json檔(如下例)。
  * 檔案複製或刪除失敗時其餘項照常搬移，之後於結束前階段記錄error事件(訊息為failed to delete data file from fdDwCurrent或failed to copy data file to fdDwCurrent)，且不呼叫funBeforeEnd。未能更新之項於fdDwCurrent維持前次內容：前次數據由fdDwCurrent讀回者，下輪再比對出同一差異而處理；由他處(如使用端資料庫)提供者因使用端函數已成功而比對不出差異，至該項再有變更並處理成功之輪，或下一次有差異且全部處理成功之輪((2)之完全同步)才補回。逐項搬移時數據檔之狀態讀不到者(如無權限、被占用)同此，不視為找不到數據檔而不計入num；例外：主鍵值過長而使<主鍵值>.json之名稱或路徑超過檔案系統上限者，不可能有數據檔，屬找不到數據檔而計入num
  *
@@ -53,8 +52,8 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  * @param {Function} [opt.funAdd=null] 輸入當有新資料時，需要連動處理之函數，須可重複執行，為必須，預設null
  * @param {Function} [opt.funModify=null] 輸入當有資料需更新時，需要連動處理之函數，須可重複執行，為必須，預設null
  * @param {Function} [opt.funRemove=null] 輸入當有資料需刪除時，需要連動處理之函數，須可重複執行，為必須，預設null
- * @param {Function} [opt.funAfterStart=null] 輸入偵測程序剛開始啟動時，需要處理之函數，預設null
- * @param {Function} [opt.funBeforeEnd=null] 輸入偵測程序要結束前，需要處理之函數，接收本輪結果物件{ success: { add, modify, remove }, failed, msgCancel }：success各陣列為處理成功之主鍵值，failed各項為{ id, mode, event, msg }，msgCancel為本輪取消訊息(否則為空字串)；呼叫時fdDwCurrent已依上方說明更新完畢，預設null
+ * @param {Function} [opt.funAfterStart=null] 輸入偵測程序剛開始啟動時，需要處理之函數，可為async函數或回傳thenable，皆等待其完成，預設null
+ * @param {Function} [opt.funBeforeEnd=null] 輸入偵測程序要結束前，需要處理之函數，可為async函數或回傳thenable，皆等待其完成，接收本輪結果物件{ success: { add, modify, remove }, failed, msgCancel, compare }：success各陣列為處理成功之主鍵值，failed各項為{ id, mode, event, msg }，msgCancel為本輪取消訊息(否則為空字串)，compare為比對所得之筆數{ numRemove, numAdd, numModify, numSame }(本輪未完成比對者為null)；呼叫時fdDwCurrent已依上方說明更新完畢，預設null
  * @param {Number|String} [opt.timeToleranceRemove=0] 輸入刪除任務之防抖時長，單位ms，須為非負安全整數(十進位數字字串照收)，預設0，代表不使用；只延後移除排程器之觸發任務紀錄(fdTaskCpSrc)，不延後刪除本身：偵測到缺漏之當輪即呼叫funRemove，刪除須延後確認者不適用(見w-data-scheduler README之〈何時用 / 不適用〉)
  * @returns {Object} 回傳事件物件，可呼叫函數on監聽change與end事件，end事件之監聽函數接收本輪結果物件(內容同funBeforeEnd所接收者)。監聽函數同步拋錯或其回傳之原生Promise被reject(如async監聽函數)皆不影響本輪：有監聽error事件時交其處理，否則以srLog.error紀錄事件listener-error(原錯誤有字串代碼者另帶code)，useShowLog時另輸出至console
  * @example
@@ -332,16 +331,10 @@ let WDwdataBuilder = async(opt = {}) => {
     //ev, 排程器回傳之事件物件
     let ev = null
 
-    //eventNameProcCompare, 比對階段之事件名
-    let eventNameProcCompare = 'proc-compare'
-
-    //numCompared, 本輪比對出之待處理項數(刪除、新增與變更), 由比對完成之紀錄取得(srLogSdr), 比對未完成時為null
-    let numCompared = null
-
-    //getFpItem, 取得資料夾fd內主鍵值id之數據檔<id>.json路徑; <id>.json不能作為單一檔名(isFileName, 依執行平台之規則)或組出之路徑不在fd之內(isPathInside)時回傳空字串, 避免操作到非該項數據檔之路徑
+    //getFpItem, 取得資料夾fd內主鍵值id之數據檔<id>.json路徑; <id>.json不能作為單一檔名(isFileName, 各平台皆用Windows之規則並拒保留裝置名)或組出之路徑不在fd之內(isPathInside)時回傳空字串, 避免操作到非該項數據檔之路徑
     let getFpItem = (fd, id) => {
         let fn = `${id}.json`
-        if (!isFileName(fn)) {
+        if (!isFileName(fn, { platform: 'win32', win32Strict: true })) {
             return ''
         }
         let fp = `${fd}/${fn}`
@@ -379,13 +372,9 @@ let WDwdataBuilder = async(opt = {}) => {
         }
     }
 
-    //srLogSdr, 交給排程器之紀錄物件, 各紀錄轉交使用端之srLog, 並由比對完成之紀錄取得numCompared;
-    //不以監聽排程器回傳之事件物件取得: 該物件交給使用端, 其上之監聽函數可被移除(removeAllListeners), 全部成功之輪會因此不完全同步
+    //srLogSdr, 交給排程器之紀錄物件, 各紀錄轉交使用端之srLog
     let srLogSdr = {
         info: (o) => {
-            if (o.event === eventNameProcCompare && o.msg === 'done') {
-                numCompared = o.numRemove + o.numAdd + o.numModify
-            }
             callSrLog('info', o)
         },
         warn: (o) => {
@@ -502,11 +491,12 @@ let WDwdataBuilder = async(opt = {}) => {
             return
         }
 
-        //success
-        let success = res.success
+        //success, compare(比對所得之筆數, 未完成比對者為null)
+        let { success, compare } = res
 
-        //check, 比對出之項全部處理成功時, 將fdDwAttime完全同步至fdDwCurrent
-        if (size(success.add) + size(success.modify) + size(success.remove) === numCompared) {
+        //check, 比對出之項全部處理成功時, 將fdDwAttime完全同步至fdDwCurrent; 筆數只取自排程器之本輪結果, 不取自事件或紀錄(其監聽函數可被使用端移除, 其內容可被改動)
+        let numDone = size(success.add) + size(success.modify) + size(success.remove)
+        if (compare !== null && numDone === compare.numRemove + compare.numAdd + compare.numModify) {
             await fsSyncFolder(fdDwAttime, fdDwCurrent)
             return
         }
@@ -519,10 +509,7 @@ let WDwdataBuilder = async(opt = {}) => {
     let funAfterStart = async() => {
 
         if (isfun(funAfterStartCall)) {
-            let r = funAfterStartCall()
-            if (ispm(r)) {
-                r = await r
-            }
+            await funAfterStartCall()
         }
 
         //無funAfterStartNec
@@ -534,10 +521,7 @@ let WDwdataBuilder = async(opt = {}) => {
         await funBeforeEndNec(res)
 
         if (isfun(funBeforeEndCall)) {
-            let r = funBeforeEndCall(res)
-            if (ispm(r)) {
-                r = await r
-            }
+            await funBeforeEndCall(res)
         }
 
     }
@@ -558,7 +542,7 @@ let WDwdataBuilder = async(opt = {}) => {
         funBeforeEnd,
         timeToleranceRemove,
         eventNameProcCallfunGetNew: 'proc-callfun-download',
-        eventNameProcCompare,
+        eventNameProcCompare: 'proc-compare',
     }
     ev = await WDataScheduler(optSdr)
 

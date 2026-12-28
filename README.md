@@ -265,16 +265,28 @@ let r1 = await run([{ id: '114115', ml: '5.1' }, { id: '114116', ml: '5.4' }])
 // => add 114115
 // => add 114116
 console.log(JSON.stringify(r1))
-// => {"success":{"add":["114115","114116"],"modify":[],"remove":[]},"failed":[],"msgCancel":""}
+// => {"success":{"add":["114115","114116"],"modify":[],"remove":[]},"failed":[],"msgCancel":"","compare":{"numRemove":0,"numAdd":2,"numModify":0,"numSame":0}}
 
 let r2 = await run([{ id: '114116', ml: '5.6' }])
 // => remove 114115
 // => modify 114116
 console.log(JSON.stringify(r2))
-// => {"success":{"add":[],"modify":["114116"],"remove":["114115"]},"failed":[],"msgCancel":""}
+// => {"success":{"add":[],"modify":["114116"],"remove":["114115"]},"failed":[],"msgCancel":"","compare":{"numRemove":1,"numAdd":0,"numModify":1,"numSame":0}}
 ```
 
 ## Breaking changes
+
+### Comparison numbers in the round result, and the same id rules on every system
+Applies to the release after 1.1.77. It needs `w-data-scheduler` 1.0.108 or later; its [Breaking changes](https://github.com/yuda-lyu/w-data-scheduler#breaking-changes) apply to this package as well.
+
+- **Round result** (the argument of `funBeforeEnd` and of the `end` listeners): it has the additional field `compare`, the numbers found by the comparison, `{ numRemove, numAdd, numModify, numSame }`. It is `null` when the round ended before the comparison was complete.
+- **Ids that cannot be a file name** (used when successful items are applied one by one)
+    - **Before**: the rules of the running platform were used. On systems other than Windows, ids with `: < > " | ? *` or control characters were applied. Reserved device names of Windows, such as `nul` or `con`, were applied on every system.
+    - **After**: the rules of Windows are used on every system, including the reserved device names. Such an item stays in `success`, is not applied, and is counted by the `warn` event `move-data-to-current` (`num`).
+- **`funAfterStart` and `funBeforeEnd` that return a thenable** (an object with a `then` function that is not a native promise, such as a query object of a database library)
+    - **Before**: the round went on without waiting for it, and an error of it was lost.
+    - **After**: it is awaited like a promise. An error cancels the round (`funAfterStart`) or is reported as an `error` event of `proc-callfun-beforeEnd` (`funBeforeEnd`).
+- **Migration**: allow the extra `compare` field if you compare whole result objects, and use ids that are valid file names on Windows.
 
 ### Data files applied one by one are replaced, not overwritten
 Applies to the release after 1.1.76.
@@ -343,13 +355,13 @@ In each case below the returned promise rejects. When an option or the folder la
 ### Ids that cannot be a file name are not applied, and `wsemi` 1.9.86
 Applies to the release after 1.1.48. It needs `wsemi` 1.9.86 or later.
 
-- **Data file `<id>.json` of an item** (used when successful items are applied one by one): the name is checked with `isFileName` of `wsemi`, with the rules of the running platform, and the path must be inside the folder.
+- **Data file `<id>.json` of an item** (used when successful items are applied one by one): the name is checked with `isFileName` of `wsemi`, with the rules of the running platform (superseded, see above), and the path must be inside the folder.
     - **Before**: only ids that the platform treated as containing a path were left out. On Windows an id with a colon could reach something other than the data file of that item (such as a data stream of another file) and could make the end of the round fail. On other systems an id with a backslash was applied.
     - **After**: ids with `/` or `\` on any system, and on Windows also ids with `: < > " | ? *` or control characters, are not applied. No data file of such an item is read, written or deleted, the other items are applied as usual, the item stays in `success` and is counted by the `warn` event `move-data-to-current` (`num`). A data file whose path would be outside its folder is not applied either, which happens when `fdDwAttime` or `fdDwCurrent` is a bare drive letter such as `D:`.
 - **Errors while applying successful items**: the `error` event of `proc-callfun-beforeEnd` (and `srLog.error`) now has the message `failed to delete data file from fdDwCurrent` or `failed to copy data file to fdDwCurrent` instead of a message such as `operation failed (code EPERM)`. The system error code is the `code` property of the error, shown in the console output when `useShowLog` is on.
 - **Task state** in `fdTaskCpActualSrc` and `fdTaskCpSrc` (from `wsemi` 1.9.86)
     - **Before**: a task state that could not be read or written was ignored.
-    - **After**: if a folder cannot be used (for example a file is at that path, or a folder is at the path of its record file), the round stops at its start with an `error` event of `proc-coreDetect`; no function of yours is called, `fdDwCurrent` is not changed, and the `end` result is empty with an empty `msgCancel`. If a record file is damaged (not a JSON object) or cannot be written, each item that needs it is listed in `failed` with `failed to update task state` after your function has run, in every round until the file is fixed.
+    - **After**: if a folder cannot be used (for example a file is at that path, or a folder is at the path of its record file), the round stops at its start with an `error` event of `proc-coreDetect` (superseded: the promise returned by `WDwdataBuilder` is now rejected instead); no function of yours is called, `fdDwCurrent` is not changed, and the `end` result is empty with an empty `msgCancel`. If a record file is damaged (not a JSON object) or cannot be written, each item that needs it is listed in `failed` with `failed to update task state` after your function has run, in every round until the file is fixed.
 - **Links** (from `wsemi` 1.9.86)
     - A volume mount point junction that points into a different parent folder is now treated like any other junction: as `fdDwAttime` it makes the copy to `fdDwCurrent` fail, and as `fdDwCurrent` the files of removed items are no longer deleted by that copy.
     - A file in `fdDwCurrent` that has other hard links is replaced instead of overwritten, so the other links keep their content.
@@ -389,6 +401,7 @@ Before `funBeforeEnd` is called, `fdDwCurrent` is updated from the result of the
         { id: '114116', mode: 'add', event: 'proc-add-callfun-add', msg: 'funAdd failed' },
     ],
     msgCancel: '', //why no item was processed in this round (e.g. 'no data', 'no difference'), otherwise ''
+    compare: { numRemove: 0, numAdd: 1, numModify: 0, numSame: 0 }, //numbers found by the comparison, null when it was not completed (added after 1.1.77)
 }
 ```
 
