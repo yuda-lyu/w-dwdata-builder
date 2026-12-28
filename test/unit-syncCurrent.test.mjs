@@ -540,6 +540,53 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('a2'), old('m1'), neu('m2'), old('s1')]))
     })
 
+    //以下為完成判定所需之比對項數(sgud/rule R-DW-01 ②): 不受使用端對回傳物件之監聽函數與對紀錄物件之改動影響, 全部成功之輪仍完全同步
+
+    //runAllDone, 全部成功之一輪, 前次另有非逐項之檔案, 本輪下載夾另有非逐項之檔案; 完全同步時前者移除、後者進入且相同項s1之檔案文字為本輪者
+    let runAllDone = async(tag, opt) => {
+        let env = getEnv(tag)
+        putCurrent(env)
+        fs.writeFileSync(`${env.fdDwCurrent}/stale.txt`, 'stale', 'utf8')
+        let r = await run(env, {
+            hook: {
+                add: async() => {
+                    fs.writeFileSync(`${env.fdDwAttime}/meta.txt`, 'meta', 'utf8')
+                },
+            },
+            ...opt,
+        })
+        assert.strict.deepEqual(r.resEnd.success, { add: ['a1', 'a2'], modify: ['m1', 'm2'], remove: ['r1', 'r2'] })
+        return r
+    }
+    let filesAllDone = { ...toFiles([neu('a1'), neu('a2'), neu('m1'), neu('m2')]), 's1.json': txtSame, 'meta.txt': 'meta' }
+
+    _.each([['change之', 'change'], ['全部', undefined]], ([name, evName]) => {
+        it(`呼叫端移除回傳物件上${name}監聽函數後, 全部成功之輪仍完全同步`, async function() {
+            let r = await runAllDone(`noListenerAllDone_${evName}`, {
+                hookEv: (ev) => {
+                    ev.removeAllListeners(evName)
+                },
+            })
+            assert.strict.deepEqual(r.snapCur, filesAllDone)
+        })
+    })
+
+    it('srLog.info改動所收之比對紀錄時, 全部成功之輪仍完全同步', async function() {
+        let n = 0
+        let r = await runAllDone('infoMutate', {
+            srLog: {
+                info: (o) => {
+                    if (o.event === 'proc-compare' && o.msg === 'done') {
+                        n++
+                        o.numAdd = 99
+                    }
+                },
+            },
+        })
+        assert.strict.equal(n, 1)
+        assert.strict.deepEqual(r.snapCur, filesAllDone)
+    })
+
     it('刪除防抖(timeToleranceRemove>0): 成功之刪除項自fdDwCurrent刪除, 失敗者保留', async function() {
         let r = await runBase('debounce', { timeToleranceRemove: 600000, failRemove: ['r1'] })
         assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('a2'), neu('m1'), neu('m2'), old('r1'), old('s1')]))
@@ -1023,6 +1070,112 @@ describe('syncCurrent', function() {
         assert.strict.equal(txt.length, 1)
         assert.ok(txt[0].includes(`code: 'EPERM'`), 'error code not kept')
         assert.strict.deepEqual(r.argsBeforeEnd, [])
+    })
+
+    //以下為逐項搬移之就位方式(sgud/rule R-DW-02): 先寫暫存檔再改名, 複製失敗之項維持前次內容; 目標為連結者不經連結寫入
+
+    //withHalfCopy, 執行fun期間, 複製至fdDwCurrent內m1之數據檔(或其暫存檔)者只寫入前半即拋ENOSPC; 回傳fun之結果與發生次數
+    let withHalfCopy = async(env, fun) => {
+        let copyOri = fs.copyFileSync
+        let num = 0
+        let pre = path.resolve(env.fdDwCurrent, 'm1.json')
+        fs.copyFileSync = (fpSrc, fpTar, ...args) => {
+            if (path.resolve(String(fpTar)).startsWith(pre)) {
+                num++
+                fs.writeFileSync(fpTar, '{"id":"m1","v', 'utf8')
+                throw Object.assign(new Error('mock copy'), { code: 'ENOSPC' })
+            }
+            return copyOri(fpSrc, fpTar, ...args)
+        }
+        try {
+            return { r: await fun(), num }
+        }
+        finally {
+            fs.copyFileSync = copyOri
+        }
+    }
+
+    _.each([['一般檔案', false], ['他檔之硬連結', true]], ([name, isHard]) => {
+        it(`逐項搬移之複製寫到一半失敗而目標為${name}時, 該項維持前次內容且不留暫存檔, 其餘成功項照常搬移, 下一輪補做`, async function() {
+            let env = getEnv(`halfCopy_${isHard}`)
+            putCurrent(env)
+            let fpOther = `${env.fd}/other.txt`
+            if (isHard) {
+                fs.linkSync(`${env.fdDwCurrent}/m1.json`, fpOther)
+            }
+            let { r, num } = await withHalfCopy(env, () => run(env, { failModify: ['m2'] }))
+            assert.strict.equal(num, 1)
+            assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('a2'), old('m1'), old('m2'), old('s1')]))
+            assert.strict.deepEqual(_.map(beforeEndErrors(r.msChange), (v) => [v.msg, v.code]), [['failed to copy data file to fdDwCurrent', 'ENOSPC']])
+            assert.strict.deepEqual(r.argsBeforeEnd, [])
+
+            //下一輪仍有失敗項而走逐項搬移: 複製得成者補做, 其他硬連結之內容不變
+            r = await run(env, { failModify: ['m2'] })
+            assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('a2'), neu('m1'), old('m2'), old('s1')]))
+            if (isHard) {
+                assert.strict.deepEqual(fs.readFileSync(fpOther, 'utf8'), JSON.stringify(old('m1')))
+            }
+        })
+    })
+
+    it('逐項搬移之目標回報為連結(注入)時, 不經連結寫入而屬複製失敗, 其餘成功項照常搬移', async function() {
+        let env = getEnv('linkMock')
+        putCurrent(env)
+        let fpLink = path.resolve(env.fdDwCurrent, 'm1.json')
+        let lstatOri = fs.lstatSync
+        fs.lstatSync = (...args) => {
+            let s = lstatOri(...args)
+            if (s && path.resolve(String(args[0])) === fpLink) {
+                s.isSymbolicLink = () => true
+                s.isFile = () => false
+            }
+            return s
+        }
+        let r = null
+        try {
+            r = await run(env, { failModify: ['m2'] })
+        }
+        finally {
+            fs.lstatSync = lstatOri
+        }
+        assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('a2'), old('m1'), old('m2'), old('s1')]))
+        assert.strict.deepEqual(_.map(beforeEndErrors(r.msChange), (v) => [v.msg, v.code]), [['failed to copy data file to fdDwCurrent', 'EINVAL']])
+        assert.strict.deepEqual(r.argsBeforeEnd, [])
+    })
+
+    it('逐項搬移之目標為檔案連結(限可建立檔案連結之環境)時, 不改寫其指向之檔案, 連結保留, 其餘成功項照常搬移', async function() {
+        let env = getEnv('linkReal')
+        putCurrent(env)
+
+        //a1(新增項)與m1(變更項)之目標皆為指向資料夾外檔案之連結
+        let outs = { a1: `${env.fd}/outsideA1.txt`, m1: `${env.fd}/outsideM1.txt` }
+        fs.rmSync(`${env.fdDwCurrent}/m1.json`)
+        try {
+            _.each(outs, (fpOut, id) => {
+                fs.writeFileSync(fpOut, `outside-${id}`, 'utf8')
+                fs.symlinkSync(path.resolve(fpOut), `${env.fdDwCurrent}/${id}.json`, 'file')
+            })
+        }
+        catch (err) {
+            this.skip() //Windows未具建立連結之權限者, 由上一案(注入)涵蓋
+        }
+
+        let r = await run(env, { failModify: ['m2'], funGetCurrent: async() => _.cloneDeep(itemsCur) })
+        _.each(outs, (fpOut, id) => {
+            assert.strict.deepEqual(fs.readFileSync(fpOut, 'utf8'), `outside-${id}`)
+            assert.ok(fs.lstatSync(`${env.fdDwCurrent}/${id}.json`).isSymbolicLink())
+        })
+        assert.strict.deepEqual(r.snapCur, { ...toFiles([neu('a2'), old('m2'), old('s1')]), 'a1.json': 'outside-a1', 'm1.json': 'outside-m1' })
+        assert.strict.deepEqual(_.map(beforeEndErrors(r.msChange), 'msg'), ['failed to copy data file to fdDwCurrent'])
+        assert.strict.deepEqual(r.argsBeforeEnd, [])
+    })
+
+    it('逐項搬移之檔名達單一名稱上限(255字元)時照常搬入', async function() {
+        let env = getEnv('nameMax')
+        let id = 'n'.repeat(250)
+        let r = await run(env, { download: [neu(id), neu('a2')], failAdd: ['a2'] })
+        assert.strict.deepEqual(r.snapCur, toFiles([neu(id)]))
+        assert.strict.deepEqual([beforeEndErrors(r.msChange), warnsMove(r.msWarn), r.argsBeforeEnd.length], [[], [], 1])
     })
 
     //以下為逐項搬移時數據檔之狀態讀不到(sgud/rule R-DW-06): 不得當成找不到數據檔而計入warn, 該項記為失敗, 其餘項照常, 本輪以固定訊息失敗而不呼叫funBeforeEnd, 下一輪補做
@@ -1628,6 +1781,114 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(_.map(linesFailed(r), 0), ['change listener failed', 'error listener failed'])
         assertNoSecret(r.lines)
         assertNoSecret(msError)
+    })
+
+    //onMove, change監聽函數僅於搬移之warn事件呼叫fun並回傳其回傳值
+    let onMove = (ev, fun) => {
+        ev.on('change', (msg) => {
+            return msg.event === 'move-data-to-current' ? fun() : undefined
+        })
+    }
+
+    //genErrCode, 帶代碼code之錯誤
+    let genErrCode = (code) => Object.assign(new Error('mock listener'), { code })
+
+    //監聽函數之錯誤紀錄: 原錯誤有字串代碼者另帶code(遮憑證), 其餘不帶; 同步拋錯與async監聽函數之reject相同(README Breaking changes)
+    _.each([
+        { name: '字串代碼', code: 'ENOSPC', exp: { code: 'ENOSPC' } },
+        { name: '含憑證之字串代碼', code: 'token=abc123secret', exp: { code: 'token=***' } },
+        { name: '數字代碼', code: 28, exp: {} },
+        { name: '空字串代碼', code: '', exp: {} },
+    ], (c, k) => {
+        _.each([['同步拋錯', () => {
+            throw genErrCode(c.code)
+        }], ['之Promise被reject', async() => {
+            throw genErrCode(c.code)
+        }]], ([way, fun], j) => {
+            it(`change監聽函數於搬移之warn事件${way}且錯誤帶${c.name}時, srLog.error之紀錄${_.isEmpty(c.exp) ? '不帶' : '帶'}code, 無unhandledRejection, 本輪照常完成`, async function() {
+                let { srLog, msWarn, msError } = genSrLogRec()
+                let r = await runWarn(`listenerCode_${k}_${j}`, {
+                    srLog,
+                    hookEv: (ev) => {
+                        onMove(ev, fun)
+                    },
+                })
+                assertRoundDone(r)
+                assert.strict.deepEqual(warnsMove(msWarn), [warnMove])
+                assert.strict.deepEqual(recListener(msError), [{ ...recListenerOf('change', 'mock listener'), ...c.exp }])
+                assert.strict.deepEqual(_.map(linesFailed(r), 0), ['change listener failed'])
+                assertNoSecret(msError)
+            })
+        })
+    })
+
+    it('async監聽函數被reject而有error監聽函數時, 原錯誤交error監聽函數而不另紀錄; error監聽函數亦被reject時兩錯誤皆紀錄且各帶其code', async function() {
+        let err = genErrCode('ENOSPC')
+        let msEvError = []
+        let logs = genSrLogRec()
+        let r = await runWarn('listenerAsyncEvError', {
+            srLog: logs.srLog,
+            hookEv: (ev) => {
+                ev.on('error', (msg) => {
+                    msEvError.push(msg)
+                })
+                onMove(ev, () => Promise.reject(err))
+            },
+        })
+        assertRoundDone(r)
+        assert.strict.deepEqual(_.map(msEvError, (v) => [v.fun, v.name, v.msg === err]), [['listener', 'change', true]])
+        assert.strict.deepEqual([recListener(logs.msError), linesFailed(r)], [[], []])
+
+        logs = genSrLogRec()
+        r = await runWarn('listenerAsyncBoth', {
+            srLog: logs.srLog,
+            hookEv: (ev) => {
+                ev.on('error', () => Promise.reject(genErrCode('EIO')))
+                onMove(ev, () => Promise.reject(err))
+            },
+        })
+        assertRoundDone(r)
+        assert.strict.deepEqual(_.sortBy(recListener(logs.msError), 'name'), [
+            { ...recListenerOf('change', 'mock listener'), code: 'ENOSPC' },
+            { ...recListenerOf('error', 'mock listener'), code: 'EIO' },
+        ])
+    })
+
+    it('end事件之async監聽函數被reject時, 以srLog.error紀錄而無unhandledRejection', async function() {
+        let { srLog, msError } = genSrLogRec()
+        let r = await runWarn('listenerAsyncEnd', {
+            srLog,
+            hookEv: (ev) => {
+                ev.on('end', () => Promise.reject(genErrCode('ENOSPC')))
+            },
+        })
+        assertRoundDone(r)
+        assert.strict.deepEqual(recListener(msError), [{ ...recListenerOf('end', 'mock listener'), code: 'ENOSPC' }])
+    })
+
+    //排程器各階段之紀錄亦經本庫轉交使用端之srLog: 失效時同樣隔離, 每筆各輸出一次固定訊息
+    _.each(_.keys(kindsFail), (name, k) => {
+        it(`srLog.info與srLog.error${name}時, 各筆紀錄皆交到且無unhandledRejection, console僅輸出固定訊息, 本輪照常完成`, async function() {
+            let got = { info: [], error: [] }
+            let r = await runWarn(`logStageFail_${k}`, {
+                srLog: {
+                    info: (o) => {
+                        got.info.push(_.omit(o, ['type']))
+                        return kindsFail[name]()
+                    },
+                    error: (o) => {
+                        got.error.push(_.omit(o, ['type']))
+                        return kindsFail[name]()
+                    },
+                },
+            })
+            assertRoundDone(r)
+            let msOf = (type) => _.map(_.filter(r.msChange, { type }), (v) => _.omit(v, ['type']))
+            assert.ok(got.info.length > 0 && got.error.length === 1)
+            assert.strict.deepEqual(got, { info: msOf('info'), error: msOf('error') })
+            assert.strict.deepEqual([linesOf(r, 'srLog.info failed').length, linesOf(r, 'srLog.error failed').length], [got.info.length, 1])
+            assertNoSecret(r.lines)
+        })
     })
 
     //跨套件規格(診斷輸出與遮罩)D5: wsemi共用語料之wire案經本庫監聽函數錯誤之紀錄呼叫點, 以語料之verify判定

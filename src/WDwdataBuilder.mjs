@@ -3,13 +3,14 @@ import each from 'lodash-es/each.js'
 import size from 'lodash-es/size.js'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
 import isbol from 'wsemi/src/isbol.mjs'
+import isestr from 'wsemi/src/isestr.mjs'
 import isfun from 'wsemi/src/isfun.mjs'
 import ispm from 'wsemi/src/ispm.mjs'
 import fsIsFolder from 'wsemi/src/fsIsFolder.mjs'
 import fsCreateFolder from 'wsemi/src/fsCreateFolder.mjs'
 import fsSyncFolder from 'wsemi/src/fsSyncFolder.mjs'
 import fsGetEntryKind from 'wsemi/src/fsGetEntryKind.mjs'
-import fsCopyFile from 'wsemi/src/fsCopyFile.mjs'
+import fsCopyFileSafe from 'wsemi/src/fsCopyFileSafe.mjs'
 import fsDeleteFile from 'wsemi/src/fsDeleteFile.mjs'
 import isFileName from 'wsemi/src/isFileName.mjs'
 import isPathInside from 'wsemi/src/isPathInside.mjs'
@@ -31,6 +32,7 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  * (3) 有處理失敗或未處理之項時，僅逐項搬移處理成功之項：新增與變更項以fdDwAttime/<主鍵值>.json覆蓋fdDwCurrent內同名檔，刪除項移除fdDwCurrent/<主鍵值>.json，其餘檔案維持前次內容。
  * 故各項數據須各自存為第1層之<主鍵值>.json且該檔僅含該項。處理成功而找不到數據檔之項不搬移，下輪依funGetCurrent比對結果再處理，並發出1筆warn事件move-data-to-current(欄位num為項數)。
  * <主鍵值>.json不能作為單一檔名之項亦屬之，且不讀寫刪任何以其組出之路徑：主鍵值帶路徑分隔字元(「/」與「\」)，於Windows另含帶冒號、< > " | ? *或控制字元者(依wsemi之isFileName，按執行平台)。
+ * 逐項覆蓋與完全同步皆先寫fdDwCurrent內之暫存檔(名稱以.tmp結尾)再改名就位，不留寫到一半之數據檔；fdDwCurrent內該項之數據檔為連結者不經連結寫入其指向，該項屬複製失敗；被其他程式開著者(Windows)重試後仍不能改名亦同。行程中途被終止時可能留下暫存檔，於下一次完全同步移除，故funGetCurrent須只讀.json檔(如下例)。
  * 檔案複製或刪除失敗時其餘項照常搬移，之後於結束前階段記錄error事件(訊息為failed to delete data file from fdDwCurrent或failed to copy data file to fdDwCurrent)，且不呼叫funBeforeEnd。未能更新之項於fdDwCurrent維持前次內容：前次數據由fdDwCurrent讀回者，下輪再比對出同一差異而處理；由他處(如使用端資料庫)提供者因使用端函數已成功而比對不出差異，至該項再有變更並處理成功之輪，或下一次有差異且全部處理成功之輪((2)之完全同步)才補回。逐項搬移時數據檔之狀態讀不到者(如無權限、被占用)同此，不視為找不到數據檔而不計入num；例外：主鍵值過長而使<主鍵值>.json之名稱或路徑超過檔案系統上限者，不可能有數據檔，屬找不到數據檔而計入num
  *
  * 選項以wsemi之getOptReader讀取(只讀opt之自有屬性)：opt未給或為null視為全部未給，給了而非一般物件即reject。keyId、五個資料夾、timeToleranceRemove、funAfterStart與funBeforeEnd未給(undefined、null)取預設，給了而無效即reject(訊息invalid opt.<鍵名>: must be …)；funDownload、funGetCurrent、funAdd、funModify與funRemove為必須。
@@ -54,7 +56,7 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  * @param {Function} [opt.funAfterStart=null] 輸入偵測程序剛開始啟動時，需要處理之函數，預設null
  * @param {Function} [opt.funBeforeEnd=null] 輸入偵測程序要結束前，需要處理之函數，接收本輪結果物件{ success: { add, modify, remove }, failed, msgCancel }：success各陣列為處理成功之主鍵值，failed各項為{ id, mode, event, msg }，msgCancel為本輪取消訊息(否則為空字串)；呼叫時fdDwCurrent已依上方說明更新完畢，預設null
  * @param {Number|String} [opt.timeToleranceRemove=0] 輸入刪除任務之防抖時長，單位ms，須為非負安全整數(十進位數字字串照收)，預設0，代表不使用；只延後移除排程器之觸發任務紀錄(fdTaskCpSrc)，不延後刪除本身：偵測到缺漏之當輪即呼叫funRemove，刪除須延後確認者不適用(見w-data-scheduler README之〈何時用 / 不適用〉)
- * @returns {Object} 回傳事件物件，可呼叫函數on監聽change與end事件，end事件之監聽函數接收本輪結果物件(內容同funBeforeEnd所接收者)。監聽函數同步拋錯不影響本輪：有監聽error事件時交其處理，否則以srLog.error紀錄事件listener-error，useShowLog時另輸出至console；async監聽函數之reject不攔截
+ * @returns {Object} 回傳事件物件，可呼叫函數on監聽change與end事件，end事件之監聽函數接收本輪結果物件(內容同funBeforeEnd所接收者)。監聽函數同步拋錯或其回傳之原生Promise被reject(如async監聽函數)皆不影響本輪：有監聽error事件時交其處理，否則以srLog.error紀錄事件listener-error(原錯誤有字串代碼者另帶code)，useShowLog時另輸出至console
  * @example
  *
  * import fs from 'fs'
@@ -88,6 +90,9 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  *
  * //funDownload
  * let funDownload = async() => {
+ *
+ *     //fsCleanFolder, 每輪寫入前先清空, 使fdDwAttime只含本輪之項
+ *     w.fsCleanFolder(fdDwAttime)
  *
  *     //items
  *     let items = [
@@ -132,6 +137,11 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  *     //items
  *     let items = []
  *     _.each(vfps, (v) => {
+ *
+ *         //check, 只讀各項之數據檔
+ *         if (v.isFolder || !_.endsWith(v.name, '.json')) {
+ *             return
+ *         }
  *
  *         let j = fs.readFileSync(v.path, 'utf8')
  *         let item = JSON.parse(j)
@@ -192,10 +202,7 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  *     funAdd,
  *     funModify,
  * }
- * let ev = await WDwdataBuilder(opt)
- *     .catch((err) => {
- *         console.log(err)
- *     })
+ * let ev = await WDwdataBuilder(opt) //選項或資料夾無效時reject
  * ev.on('change', (msg) => {
  *     delete msg.type
  *     delete msg.timeRunStart
@@ -328,7 +335,7 @@ let WDwdataBuilder = async(opt = {}) => {
     //eventNameProcCompare, 比對階段之事件名
     let eventNameProcCompare = 'proc-compare'
 
-    //numCompared, 本輪比對出之待處理項數(刪除、新增與變更), 由比對完成事件取得, 比對未完成時為null
+    //numCompared, 本輪比對出之待處理項數(刪除、新增與變更), 由比對完成之紀錄取得(srLogSdr), 比對未完成時為null
     let numCompared = null
 
     //getFpItem, 取得資料夾fd內主鍵值id之數據檔<id>.json路徑; <id>.json不能作為單一檔名(isFileName, 依執行平台之規則)或組出之路徑不在fd之內(isPathInside)時回傳空字串, 避免操作到非該項數據檔之路徑
@@ -372,7 +379,24 @@ let WDwdataBuilder = async(opt = {}) => {
         }
     }
 
-    //logListenerError, 紀錄監聽函數拋出之錯誤(err取自evEmit交給funLog之細節, 已由wsemi遮憑證): console(useShowLog)與srLog.error; 不派發change事件, 免拋錯之監聽函數遞迴
+    //srLogSdr, 交給排程器之紀錄物件, 各紀錄轉交使用端之srLog, 並由比對完成之紀錄取得numCompared;
+    //不以監聽排程器回傳之事件物件取得: 該物件交給使用端, 其上之監聽函數可被移除(removeAllListeners), 全部成功之輪會因此不完全同步
+    let srLogSdr = {
+        info: (o) => {
+            if (o.event === eventNameProcCompare && o.msg === 'done') {
+                numCompared = o.numRemove + o.numAdd + o.numModify
+            }
+            callSrLog('info', o)
+        },
+        warn: (o) => {
+            callSrLog('warn', o)
+        },
+        error: (o) => {
+            callSrLog('error', o)
+        },
+    }
+
+    //logListenerError, 紀錄監聽函數拋出之錯誤(err取自evEmit交給funLog之細節, 為已由wsemi遮憑證之拷貝): console(useShowLog)與srLog.error(錯誤有字串代碼者另帶code, 同w-data-scheduler); 不派發change事件, 免拋錯之監聽函數遞迴
     let logListenerError = (name, err) => {
         if (useShowLog) {
             try {
@@ -380,10 +404,11 @@ let WDwdataBuilder = async(opt = {}) => {
             }
             catch (errConsole) {}
         }
-        callSrLog('error', { event: 'listener-error', name, msg: getErrorMessage(err) })
+        let code = get(err, 'code')
+        callSrLog('error', { event: 'listener-error', name, ...(isestr(code) ? { code } : {}), msg: getErrorMessage(err) })
     }
 
-    //reportListenerError, evEmit之funLog: 監聽函數同步拋錯而未監聽error事件(detail.err), 或error監聽函數本身亦拋錯(另有detail.err2)
+    //reportListenerError, evEmit之funLog: 監聽函數同步拋錯或其回傳之原生Promise被reject而未監聽error事件(detail.err), 或error監聽函數本身亦失敗(另有detail.err2)
     let reportListenerError = (label, safe, detail) => {
         logListenerError(get(detail, 'event'), get(detail, 'err'))
         let errOfError = get(detail, 'err2')
@@ -392,7 +417,7 @@ let WDwdataBuilder = async(opt = {}) => {
         }
     }
 
-    //emitWarn, 發出warn之change事件並呼叫srLog.warn, 監聽函數與紀錄函數之錯誤各自隔離(作法同w-data-scheduler), 不影響彼此與結束前階段; async監聽函數之reject不攔截
+    //emitWarn, 發出warn之change事件並呼叫srLog.warn, 監聽函數(同步拋錯與回傳之原生Promise被reject)與紀錄函數之錯誤各自隔離(作法同w-data-scheduler), 不影響彼此與結束前階段
     let emitWarn = (o) => {
         evEmit(ev, 'change', [{ type: 'warn', ...o }], { tag: 'w-dwdata-builder', funLog: reportListenerError })
         callSrLog('warn', o)
@@ -448,12 +473,12 @@ let WDwdataBuilder = async(opt = {}) => {
             }
         })
 
-        //add, modify
+        //add, modify, 以fsCopyFileSafe先寫同資料夾之暫存檔再改名就位(同fsSyncFolder): 失敗時目標維持前次內容, 目標為連結者拒收而不經連結寫入其指向
         each([...success.add, ...success.modify], (id) => {
             let fpTar = getFpItem(fdDwCurrent, id)
             let fpSrc = fpTar === '' ? '' : getFpItem(fdDwAttime, id) //來源與目標兩路徑皆須合
             if (isItemFile(fpSrc, msgCopy)) {
-                keepError(fsCopyFile(fpSrc, fpTar), msgCopy)
+                keepError(fsCopyFileSafe(fpSrc, fpTar), msgCopy)
             }
         })
 
@@ -522,7 +547,7 @@ let WDwdataBuilder = async(opt = {}) => {
         fdTagRemove,
         fdTaskCpActualSrc,
         fdTaskCpSrc,
-        srLog,
+        srLog: srLogSdr,
         useShowLog,
         funGetNew: funDownload,
         funGetCurrent,
@@ -536,13 +561,6 @@ let WDwdataBuilder = async(opt = {}) => {
         eventNameProcCompare,
     }
     ev = await WDataScheduler(optSdr)
-
-    //on, 排程器開始偵測前先延遲脫勾, 故取得ev後立即監聽可收到比對完成事件
-    ev.on('change', (msg) => {
-        if (msg.event === eventNameProcCompare && msg.msg === 'done') {
-            numCompared = msg.numRemove + msg.numAdd + msg.numModify
-        }
-    })
 
     return ev
 }

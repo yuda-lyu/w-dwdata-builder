@@ -229,6 +229,11 @@ let run = async() => {
         let items = []
         _.each(vfps, (v) => {
 
+            //check, 只讀各項之數據檔
+            if (v.isFolder || !_.endsWith(v.name, '.json')) {
+                return
+            }
+
             let j = fs.readFileSync(v.path, 'utf8')
             let item = JSON.parse(j)
 
@@ -289,10 +294,7 @@ let run = async() => {
         funModify,
         timeToleranceRemove: 4 * 1000, //4s
     }
-    let ev = await WDwdataBuilder(opt)
-        .catch((err) => {
-            console.log(err)
-        })
+    let ev = await WDwdataBuilder(opt) //選項或資料夾無效時reject
     ev.on('change', (msg) => {
         delete msg.type
         delete msg.timeRunStart

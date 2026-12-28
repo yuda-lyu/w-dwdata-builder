@@ -72,6 +72,9 @@ w.fsCleanFolder(fdTaskCpSrc)
 //funDownload
 let funDownload = async() => {
 
+    //fsCleanFolder, 每輪寫入前先清空, 使fdDwAttime只含本輪之項
+    w.fsCleanFolder(fdDwAttime)
+
     //items
     let items = [
         {
@@ -115,6 +118,11 @@ let funGetCurrent = async() => {
     //items
     let items = []
     _.each(vfps, (v) => {
+
+        //check, 只讀各項之數據檔
+        if (v.isFolder || !_.endsWith(v.name, '.json')) {
+            return
+        }
 
         let j = fs.readFileSync(v.path, 'utf8')
         let item = JSON.parse(j)
@@ -175,10 +183,7 @@ let opt = {
     funAdd,
     funModify,
 }
-let ev = await WDwdataBuilder(opt)
-    .catch((err) => {
-        console.log(err)
-    })
+let ev = await WDwdataBuilder(opt) //選項或資料夾無效時reject
 ev.on('change', (msg) => {
     delete msg.type
     delete msg.timeRunStart
@@ -238,9 +243,11 @@ let opt = {
         }
         return source
     },
-    //funGetCurrent, 讀回前次處理成功之數據
+    //funGetCurrent, 讀回前次處理成功之數據, 只讀各項之數據檔
     funGetCurrent: async() => {
-        return w.fsTreeFolder(fdDwCurrent, { levelLimit: 1 }).map((v) => JSON.parse(fs.readFileSync(v.path, 'utf8')))
+        return w.fsTreeFolder(fdDwCurrent, { levelLimit: 1 })
+            .filter((v) => !v.isFolder && v.name.endsWith('.json'))
+            .map((v) => JSON.parse(fs.readFileSync(v.path, 'utf8')))
     },
     funAdd: async(v) => console.log('add', v.id),
     funModify: async(v) => console.log('modify', v.id),
@@ -268,6 +275,24 @@ console.log(JSON.stringify(r2))
 ```
 
 ## Breaking changes
+
+### Data files applied one by one are replaced, not overwritten
+Applies to the release after 1.1.76.
+
+- **Copying the data file of an added or changed item**. It concerns rounds in which some items failed or were not processed, where the successful items are applied to `fdDwCurrent` one by one.
+    - **Before**: the data file in `fdDwCurrent` was overwritten in place. When the copy failed (for example the disk was full), its previous content was lost or cut off. When a link was at that path, the content was written to the target of the link.
+    - **After**: the content is written to a temporary file in `fdDwCurrent` (its name ends with `.tmp`), which is then renamed to `<id>.json`, as in a round where every item succeeds. When the copy fails, the previous content is kept and the temporary file is removed.
+    - The copy now fails when a link is at the path of the data file and, on Windows, when another program keeps the data file open (after retries of about 0.3 seconds) or when it is a read-only file that has other hard links. Such an item is reported like any other failed copy: an `error` event of `proc-callfun-beforeEnd` with `failed to copy data file to fdDwCurrent`, and `funBeforeEnd` is not called. The other items are applied.
+    - If the process is ended during a copy, the temporary file can stay in `fdDwCurrent` until the next round in which every item succeeds.
+- **Removing listeners from the returned object** (for example `ev.removeAllListeners('change')`)
+    - **Before**: rounds in which every item succeeded then applied the items one by one, so other files in `fdDwCurrent` were neither updated nor deleted.
+    - **After**: `fdDwCurrent` is made an exact copy of `fdDwAttime`, no matter which listeners are present.
+- **`listener-error` records** (`srLog.error`) of the `move-data-to-current` event also have `code` when the error of the listener has a string code.
+- **Migration**
+    - Read only the `.json` files in `funGetCurrent`, as in the examples above.
+    - Do not keep files in `fdDwCurrent` open while a round is running, and use ordinary files there instead of links.
+    - Allow the extra `code` field if you compare whole `srLog` records.
+    - If your code follows an earlier version of the example, also empty `fdDwAttime` at the start of `funDownload`, and do not continue with `ev.on` after catching an error of `WDwdataBuilder`: there is no returned object in that case.
 
 ### A file at the path of a working folder has the code `ENOTDIR`
 Applies to the release after 1.1.74, with `wsemi` 1.9.128.
@@ -339,7 +364,7 @@ Applies to the release after 1.1.47. It needs `w-data-scheduler` 1.0.79 or later
 - **Listeners of the returned object** (`change`, `end`)
     - **Before**: a listener that threw synchronously could cancel the stage in progress or end the process. On the `move-data-to-current` event of this package it also prevented the `srLog.warn` call.
     - **After**: the error is caught and the round continues. If you listen to the `error` event of the returned object, it receives `{ fun: 'listener', name, msg, args }` (`msg` is the thrown value, not masked). Otherwise `srLog.error` receives `{ event: 'listener-error', name, msg }`, and with `useShowLog` the console prints `change listener failed` or `end listener failed` with the error.
-    - Rejections of `async` listeners are not caught; handle errors inside your `async` listener.
+    - A listener that returns a rejected native promise, such as an `async` listener, is handled in the same way.
 - **Credentials** such as URL passwords, `password=...`, `token=...` and `Bearer ...` are replaced by `***` in the `msg` of `error` events and in the console output.
 - **Delete tags** (`timeToleranceRemove > 0`): a broken tag file in `fdTagRemove` no longer stops the other pending removals; it is kept and reported as an `error` event. See the `w-data-scheduler` notes for the accepted time format.
 - **Folders** (`wsemi` 1.9.85, required by that scheduler version): `fdDwAttime` and `fdDwCurrent` must not be the same folder or contain each other, and `fdDwAttime` must not contain links (symbolic links or junctions). Otherwise, when every item succeeded and `fdDwAttime` is copied to `fdDwCurrent`, an `error` event of `proc-callfun-beforeEnd` is recorded, `fdDwCurrent` is not updated and `funBeforeEnd` is not called.

@@ -31,6 +31,9 @@ w.fsCleanFolder(fdTaskCpSrc)
 //funDownload
 let funDownload = async() => {
 
+    //fsCleanFolder, 每輪寫入前先清空, 使fdDwAttime只含本輪之項
+    w.fsCleanFolder(fdDwAttime)
+
     //items
     let items = [
         {
@@ -74,6 +77,11 @@ let funGetCurrent = async() => {
     //items
     let items = []
     _.each(vfps, (v) => {
+
+        //check, 只讀各項之數據檔
+        if (v.isFolder || !_.endsWith(v.name, '.json')) {
+            return
+        }
 
         let j = fs.readFileSync(v.path, 'utf8')
         let item = JSON.parse(j)
@@ -134,10 +142,7 @@ let opt = {
     funAdd,
     funModify,
 }
-let ev = await WDwdataBuilder(opt)
-    .catch((err) => {
-        console.log(err)
-    })
+let ev = await WDwdataBuilder(opt) //選項或資料夾無效時reject
 ev.on('change', (msg) => {
     delete msg.type
     delete msg.timeRunStart

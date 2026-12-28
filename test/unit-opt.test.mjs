@@ -675,12 +675,16 @@ describe('opt', function() {
 
         })
 
+        //既有資料夾以跟進連結之stat判定(prepFolder), 不依lstat: 現行於建構時不取其lstat, 故只驗替身確有作用而不驗次數; 改以lstat判定者此案轉紅
         it('既有資料夾之lstat一時遭拒時不因此reject', async function() {
             let fd = getCase('denied-lstat')
             let target = path.join(fd, 'exist')
             fs.mkdirSync(target)
             await inCwd(fd, async () => {
-                let ev = await withPatch(['lstatSync'], (p) => p === target, 'EACCES', () => WDwdataBuilder(base({ fdDwAttime: './exist' })))
+                let ev = await withPatch(['lstatSync'], (p) => p === target, 'EACCES', () => {
+                    assert.throws(() => fs.lstatSync(target), { code: 'EACCES' })
+                    return WDwdataBuilder(base({ fdDwAttime: './exist' }))
+                })
                 await new Promise((resolve) => ev.on('end', resolve))
             })
             assert.ok(fs.statSync(target).isDirectory())
