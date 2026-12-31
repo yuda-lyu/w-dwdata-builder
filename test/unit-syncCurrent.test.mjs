@@ -472,14 +472,14 @@ describe('syncCurrent', function() {
         let env = getEnv('unprocessed')
         putCurrent(env)
 
-        //bad, 主鍵僅於比對時可讀取1次, 逐項處理讀取時拋錯, 使其後之項未被處理
+        //bad, 主鍵可讀取2次(取得下載數據後判定主鍵值1次, 比對時1次), 逐項處理讀取時拋錯, 使其後之項未被處理
         let n = 0
         let bad = { ver: '2', note: 'new-aBad' }
         Object.defineProperty(bad, 'id', {
             enumerable: true,
             get: () => {
                 n++
-                if (n > 1) {
+                if (n > 2) {
                     throw new Error('mock getter')
                 }
                 return 'aBad'
@@ -691,7 +691,21 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(_.values(r.snapCur), [JSON.stringify(neu('key'))]) //不分大小寫之檔案系統上兩主鍵為同一檔名
     })
 
-    it('主鍵含路徑分隔字元之項不依其路徑搬移或刪除, 不觸及fdDwAttime與fdDwCurrent以外之檔案', async function() {
+    //idsFailed, 本輪failed各項之主鍵值; msgIdName, 主鍵值不能作檔名或與較前之項僅大小寫不同者之固定訊息(sgud/rule R-DW-07)
+    let idsFailed = (r) => {
+        return _.map(r.resEnd.failed, 'id')
+    }
+    let msgIdName = 'invalid primary key value: must be a single file or folder name'
+
+    //errsItem, 取出新增與變更階段之error事件, 各為[事件, 主鍵值, 訊息]
+    let errsItem = (ms) => {
+        let vs = _.filter(ms, (v) => {
+            return v.type === 'error' && (v.event === 'proc-add-callfun-add' || v.event === 'proc-diff-callfun-modify')
+        })
+        return _.map(vs, (v) => [v.event, v.id, v.msg])
+    }
+
+    it('主鍵含路徑分隔字元之新增項列failed, 刪除項照常呼叫, 皆不依其路徑搬移或刪除, 不觸及fdDwAttime與fdDwCurrent以外之檔案', async function() {
         let env = getEnv('idPath', { fdAttimeSub: 'a/dwAttime', fdCurrentSub: 'b/dwCurrent' })
         let seps = ['/']
         if (process.platform === 'win32') {
@@ -721,9 +735,10 @@ describe('syncCurrent', function() {
             rr[`victim${i}.json`] = `victim${i}`
         })
         assert.strict.deepEqual(snap(`${env.fd}/b`), rr)
-        assert.strict.deepEqual(r.resEnd.success.add, idsOut)
-        assert.strict.deepEqual(r.resEnd.success.remove, idsVictim)
-        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [seps.length * 2])
+        assert.strict.deepEqual(r.resEnd.success, { add: [], modify: [], remove: idsVictim })
+        assert.strict.deepEqual(idsFailed(r), [...idsOut, 'aFail'])
+        assert.strict.deepEqual(r.calls, [..._.map(idsVictim, (id) => `remove:${id}`), 'add:aFail'])
+        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [seps.length]) //只含刪除項
     })
 
     //以下為<主鍵值>.json之檔名與路徑判定(sgud/rule R-DW-05): isFileName(各平台皆用Windows之規則並拒保留裝置名)與isPathInside, 不合者不讀寫刪任何以其組出之路徑
@@ -804,14 +819,15 @@ describe('syncCurrent', function() {
         return { env, r, chs, idsAdd, idsMod, idsRem, accessed }
     }
 
-    //chkRoundNames, 本輪不取消、他項照常搬移, 帶字元之項照列success(僅不搬移)並計入warn之num
+    //chkRoundNames, 本輪不取消、他項照常搬移; 帶字元之新增與變更項不呼叫使用端函數而列failed, 刪除項照常呼叫、照列success(僅不搬移)並計入warn之num
     let chkRoundNames = ({ r, idsAdd, idsMod, idsRem, chs }) => {
         assert.strict.equal(r.resEnd.msgCancel, '')
-        assert.strict.deepEqual(_.map(r.resEnd.failed, 'id'), ['aFail'])
-        assert.strict.deepEqual(_.sortBy(r.resEnd.success.add), _.sortBy(['a1', ...idsAdd]))
-        assert.strict.deepEqual(_.sortBy(r.resEnd.success.modify), _.sortBy(['m1', ...idsMod]))
+        assert.strict.deepEqual(_.sortBy(idsFailed(r)), _.sortBy(['aFail', ...idsAdd, ...idsMod]))
+        assert.strict.deepEqual(_.sortBy(r.calls), _.sortBy(['add:a1', 'add:aFail', 'modify:m1', 'remove:r1', ..._.map(idsRem, (id) => `remove:${id}`)]))
+        assert.strict.deepEqual(r.resEnd.success.add, ['a1'])
+        assert.strict.deepEqual(r.resEnd.success.modify, ['m1'])
         assert.strict.deepEqual(_.sortBy(r.resEnd.success.remove), _.sortBy(['r1', ...idsRem]))
-        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [chs.length * 3])
+        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [chs.length])
         assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('m1'), old('s1')]))
         assert.strict.deepEqual(beforeEndErrors(r.msChange), [])
         assert.strict.equal(r.argsBeforeEnd.length, 1)
@@ -856,8 +872,9 @@ describe('syncCurrent', function() {
                 spy.restore()
             }
             assert.ok(!_.some(spy.paths, (p) => p.endsWith('/nul.json') || p.endsWith('/CON.json')), 'device name accessed')
-            assert.strict.deepEqual(r.resEnd.success, { add: ['a1', 'CON'], modify: [], remove: ['nul'] })
-            assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [2])
+            assert.strict.deepEqual(r.resEnd.success, { add: ['a1'], modify: [], remove: ['nul'] })
+            assert.strict.deepEqual(idsFailed(r), ['CON', 'aFail'])
+            assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [1])
             assert.strict.deepEqual(r.snapCur, toFiles([neu('a1')]))
         })
 
@@ -918,9 +935,9 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(r2.snapCur, { ...toFiles(itemsDw), 's1.json': txtSame }) //契約: 呼叫funBeforeEnd時fdDwCurrent已更新完畢
     })
 
-    it('一般主鍵值(含空白、非ASCII、符號、數字、「.」與「..」)之數據檔照常搬移與刪除', async function() {
+    it('一般主鍵值(含空白、非ASCII、符號、數字、中間或開頭有「.」者)之數據檔照常搬移與刪除', async function() {
         let env = getEnv('namesOk')
-        let ids = ['.', '..', 'x..y', 'a b', '中文', 'a(1)\'#%&;=,+@!~^`$[]{}', 123]
+        let ids = ['.x', 'x..y', 'a b', '中文', 'a(1)\'#%&;=,+@!~^`$[]{}', 123]
         let itemsOld = _.map(ids, (id) => old(id))
         putCurrent(env, [old('rm .x'), ...itemsOld])
         let download = [..._.map(ids, (id) => neu(id)), neu('add 加.x'), neu('aFail')]
@@ -928,6 +945,272 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(warnsMove(r.msWarn), [])
         assert.strict.deepEqual(r.snapCur, toFiles([..._.map(ids, (id) => neu(id)), neu('add 加.x')]))
         assert.strict.equal(r.argsBeforeEnd.length, 1)
+    })
+
+    //以下為主鍵值不能作檔名或資料夾名、或與較前之項僅大小寫不同者(sgud/rule R-DW-07): 新增與變更項不呼叫使用端函數而列failed, 刪除項照常; 內容未變者不列failed且其數據檔保留
+
+    //idsBad, 不能作單一檔名或資料夾名之主鍵值, 或其<主鍵值>.json逾255字元者; file: 該項之<主鍵值>.json本身寫得出且不致影響他檔
+    let idsBad = [
+        { id: 'a.', file: true },
+        { id: 'a ', file: true },
+        { id: '.', file: true },
+        { id: '..', file: true },
+        { id: 'CON', file: false },
+        { id: 'nul.txt', file: false },
+        { id: 'x/y', file: false },
+        { id: 'x\\y', file: false },
+        { id: 'x:y', file: false },
+        { id: 'x|y', file: false },
+        { id: 'L'.repeat(251), file: false },
+    ]
+
+    //genDownloadBad, 清空fdDwAttime後寫入files各項, 回傳items
+    let genDownloadBad = (env, items, files, keyId = 'id') => {
+        return async() => {
+            w.fsCleanFolder(env.fdDwAttime)
+            _.each(files, (v) => {
+                writeItem(env.fdDwAttime, v, keyId)
+            })
+            return _.cloneDeep(items)
+        }
+    }
+
+    _.each(['win32', 'linux'], (platform) => {
+        it(`平台為${platform}: 主鍵值不能作檔名或資料夾名之新增與變更項不呼叫使用端函數, 以固定訊息列failed且每輪重試, 不進fdDwCurrent; 他項照常`, async function() {
+            for (let [k, c] of idsBad.entries()) {
+                for (let mode of ['add', 'modify']) {
+                    let tag = `${mode} ${JSON.stringify(c.id.slice(0, 20))}`
+                    let env = getEnv(`idBad-${platform}-${k}-${mode}`)
+                    let itemsOld = mode === 'modify' ? [old(c.id)] : []
+                    putCurrent(env, [old('m1'), old('r1'), ...(c.file ? itemsOld : [])])
+                    let items = [neu('a1'), neu(c.id), neu('m1')]
+                    let funDownload = genDownloadBad(env, items, c.file ? items : [neu('a1'), neu('m1')])
+                    let funGetCurrent = async() => [...readItems(env.fdDwCurrent), ...(c.file ? [] : itemsOld)]
+                    let snapRes = toFiles([neu('a1'), neu('m1'), ...(c.file ? itemsOld : [])])
+                    let event = mode === 'add' ? 'proc-add-callfun-add' : 'proc-diff-callfun-modify'
+                    let msg = mode === 'add' ? 'funAdd failed' : 'funModify failed'
+                    let r1 = await withPlatform(platform, () => run(env, { funDownload, funGetCurrent }))
+                    assert.strict.deepEqual(r1.calls, ['remove:r1', 'add:a1', 'modify:m1'], tag)
+                    assert.strict.deepEqual(r1.resEnd.success, { add: ['a1'], modify: ['m1'], remove: ['r1'] }, tag)
+                    assert.strict.deepEqual(r1.resEnd.failed, [{ id: c.id, mode, event, msg }], tag)
+                    assert.strict.deepEqual(errsItem(r1.msChange), [[event, c.id, msgIdName]], tag)
+                    assert.strict.deepEqual([r1.snapCur, warnsMove(r1.msWarn), beforeEndErrors(r1.msChange)], [snapRes, [], []], tag)
+                    let r2 = await withPlatform(platform, () => run(env, { funDownload, funGetCurrent }))
+                    assert.strict.deepEqual([r2.calls, idsFailed(r2), r2.snapCur], [[], [c.id], snapRes], tag)
+                }
+            }
+        })
+    })
+
+    it('主鍵不是id時, 依所指定主鍵之值判定可否作檔名', async function() {
+        let env = getEnv('idBadKey')
+        let items = [{ id: 'a.', tag: 't1' }, { id: 't2', tag: 'b.' }]
+        let r = await run(env, { keyId: 'tag', funGetCurrent: async() => [], funDownload: genDownloadBad(env, items, items, 'tag') })
+        assert.strict.deepEqual([r.calls, idsFailed(r)], [['add:t1'], ['b.']])
+        assert.strict.deepEqual(r.snapCur, toFiles([items[0]], 'tag'))
+    })
+
+    it('與清單內較前之項僅大小寫不同之新增與變更項, 不呼叫使用端函數而以固定訊息列failed, 較前之項照常; 次序由下載數據之次序決定', async function() {
+        let env = getEnv('idCaseDup')
+        putCurrent(env, [old('abc2')])
+        //funDownload只寫較前之項之檔: 不分大小寫之檔案系統上, 後者之檔會覆寫前者
+        let ids = ['Key', 'KEY', 'key', 'ABC2', 'abc2', '\u0391\u03a3', '\u03b1\u03c3', 'other']
+        let items = _.map(ids, neu)
+        let funDownload = genDownloadBad(env, items, _.map(['Key', 'ABC2', '\u0391\u03a3', 'other'], neu))
+        let r = await run(env, { funDownload, funGetCurrent: null })
+        assert.strict.deepEqual(r.calls, ['add:Key', 'add:ABC2', 'add:\u0391\u03a3', 'add:other'])
+        assert.strict.deepEqual(idsFailed(r), ['KEY', 'key', '\u03b1\u03c3', 'abc2'])
+        assert.strict.deepEqual(errsItem(r.msChange), [
+            ['proc-add-callfun-add', 'KEY', msgIdName],
+            ['proc-add-callfun-add', 'key', msgIdName],
+            ['proc-add-callfun-add', '\u03b1\u03c3', msgIdName],
+            ['proc-diff-callfun-modify', 'abc2', msgIdName],
+        ])
+
+        //其後各輪較前之項無差異, 較後之項仍列failed而不呼叫
+        let r2 = await run(env, { funDownload, funGetCurrent: null })
+        assert.strict.deepEqual(r2.calls, [])
+        assert.strict.deepEqual(_.without(idsFailed(r2), 'abc2'), ['KEY', 'key', '\u03b1\u03c3'])
+
+        //次序對調時, 改由在前者照常
+        let env2 = getEnv('idCaseDup2')
+        let r3 = await run(env2, { funDownload: genDownloadBad(env2, [neu('KEY'), neu('Key')], [neu('KEY')]) })
+        assert.strict.deepEqual([r3.calls, idsFailed(r3)], [['add:KEY'], ['Key']])
+        assert.strict.deepEqual(r3.snapCur, toFiles([neu('KEY')]))
+    })
+
+    it('同一主鍵值(含數字)於各輪重複出現時不視為僅大小寫不同: 判定只在一輪之清單內', async function() {
+        let env = getEnv('idCaseRounds')
+        let r1 = await run(env, { download: [neu('Key'), neu(5)] })
+        assert.strict.deepEqual([r1.calls, idsFailed(r1)], [['add:Key', 'add:5'], []])
+        w.fsCleanFolder(env.fdDwCurrent)
+        let r2 = await run(env, { download: [neu('key'), neu(5)] })
+        assert.strict.deepEqual([r2.calls, idsFailed(r2)], [['add:key', 'add:5'], []])
+    })
+
+    it('刪除項之主鍵值不能作檔名或資料夾名時照常呼叫funRemove; <主鍵值>.json可作檔名者, 全部成功與有失敗項之輪皆移除其數據檔', async function() {
+        for (let failAdd of [[], ['a1']]) {
+            let env = getEnv(`idBadRemove${failAdd.length}`)
+            let items = [old('a.'), old('.'), old('s1')]
+            putCurrent(env, items)
+            let r = await run(env, { download: [old('s1'), neu('a1')], failAdd })
+            assert.strict.deepEqual(r.calls, ['remove:.', 'remove:a.', 'add:a1'])
+            assert.strict.deepEqual([r.resEnd.success.remove, idsFailed(r)], [['.', 'a.'], failAdd])
+            assert.strict.deepEqual(_.keys(r.snapCur).sort(), failAdd.length > 0 ? ['s1.json'] : ['a1.json', 's1.json'])
+            let r2 = await run(env, { download: [old('s1'), neu('a1')] })
+            assert.strict.deepEqual(r2.calls, failAdd.length > 0 ? ['add:a1'] : [])
+        }
+    })
+
+    it('清單含主鍵值不能作檔名而內容未變之項時, 該項不呼叫函數亦不列failed; 本輪他項雖全部成功亦只逐項搬移, 該項與清單以外之既有檔保留, 其後判為無差異', async function() {
+        let env = getEnv('idBadSame')
+        putCurrent(env, [old('a.'), old('m1'), old('r1'), old('s1')])
+        fs.writeFileSync(`${env.fdDwCurrent}/meta.txt`, 'meta', 'utf8')
+        let items = [old('a.'), neu('a1'), neu('m1'), old('s1')]
+        //fdDwAttime不含a.之檔(改名存放或略過者), 完全同步會移除fdDwCurrent內之a..json而使下輪判為新增
+        let funDownload = genDownloadBad(env, items, [neu('a1'), neu('m1'), old('s1')])
+        let r = await run(env, { funDownload })
+        assert.strict.deepEqual(r.calls, ['remove:r1', 'add:a1', 'modify:m1'])
+        assert.strict.deepEqual([r.resEnd.failed, warnsMove(r.msWarn)], [[], []])
+        assert.strict.deepEqual(r.snapCur, { ...toFiles([old('a.'), neu('a1'), neu('m1'), old('s1')]), 'meta.txt': 'meta' })
+        let r2 = await run(env, { funDownload })
+        assert.strict.deepEqual([r2.calls, r2.resEnd.msgCancel], [[], 'no difference'])
+    })
+
+    it('主鍵值讀取即拋錯、列不是物件、主鍵值無效或完全相同而重複者, 於取得下載數據後之判定不處置, 仍於比對階段取消本輪', async function() {
+        let bad = { ver: '2' }
+        Object.defineProperty(bad, 'id', {
+            enumerable: true,
+            get: () => {
+                throw new Error('mock getter')
+            },
+        })
+        //keyNoText, 主鍵值為不能轉為文字之物件
+        let rows = { getter: bad, null: null, number: 5, noKey: { ver: '2' }, keyObject: { id: {} }, keyNoText: { id: Object.create(null) }, dup: neu('a1') }
+        for (let name of _.keys(rows)) {
+            let env = getEnv(`idRow-${name}`)
+            putCurrent(env)
+            let snapBefore = snap(env.fdDwCurrent)
+            let r = await run(env, { funDownload: async() => [neu('a1'), rows[name], neu('CON')] })
+            assert.strict.deepEqual([r.calls, r.resEnd.msgCancel, r.snapCur], [[], 'error at proc-compare', snapBefore], name)
+        }
+    })
+
+    //以下為未給funGetCurrent時之預設讀取(sgud/rule R-DW-08): 讀取fdDwCurrent第1層之<主鍵值>.json(逐檔判定見unit-readDataItems)
+
+    //warnRead, 有num個無效數據檔時之warn紀錄
+    let warnRead = (num) => {
+        return { event: 'read-data-from-current', num, msg: 'some data files in fdDwCurrent are not valid, their items are treated as missing' }
+    }
+
+    //warnsRead, 取出讀取前次數據之warn紀錄
+    let warnsRead = (ms) => {
+        return _.filter(ms, (v) => v.event === 'read-data-from-current')
+    }
+
+    it('未給funGetCurrent時, 以fdDwCurrent之數據檔為前次數據: 新增、無差異、變更、失敗重試、刪除各輪皆正確, 不發讀取之warn', async function() {
+        let env = getEnv('defaultRounds')
+        let rounds = [
+            { opt: { download: [old('a1'), old('a2')] }, calls: ['add:a1', 'add:a2'], cur: [old('a1'), old('a2')] },
+            { opt: { download: [old('a1'), old('a2')] }, calls: [], cur: [old('a1'), old('a2')] },
+            { opt: { download: [neu('a1'), old('a2'), neu(5)], failModify: ['a1'] }, calls: ['add:5', 'modify:a1'], cur: [old('a1'), old('a2'), neu(5)] },
+            { opt: { download: [neu('a1'), neu(5)] }, calls: ['remove:a2', 'modify:a1'], cur: [neu('a1'), neu(5)] },
+            { opt: { download: [neu('a1'), neu(5)] }, calls: [], cur: [neu('a1'), neu(5)] },
+        ]
+        for (let [k, c] of rounds.entries()) {
+            let r = await run(env, { funGetCurrent: null, ...c.opt })
+            assert.strict.deepEqual([r.calls, r.snapCur, warnsRead(r.msChange)], [c.calls, toFiles(c.cur), []], `round ${k}`)
+        }
+    })
+
+    it('未給funGetCurrent而fdDwCurrent有無效之數據檔時, 視為沒有該項而以新增處理, change事件(含第1輪)與srLog.warn各收到1筆; 全部成功之輪清除, 有失敗項之輪保留', async function() {
+        let env = getEnv('defaultInvalid')
+        let itemsOld = [old('s1'), old('m1')]
+        putCurrent(env, itemsOld)
+        fs.writeFileSync(`${env.fdDwCurrent}/broken.json`, '{"id":"bro', 'utf8')
+        fs.writeFileSync(`${env.fdDwCurrent}/other.json`, JSON.stringify(old('x')), 'utf8')
+        fs.writeFileSync(`${env.fdDwCurrent}/left.tmp`, 'tmp', 'utf8')
+        fs.mkdirSync(`${env.fdDwCurrent}/sub`)
+        let others = _.omit(snap(env.fdDwCurrent), ['s1.json', 'm1.json'])
+        let download = [old('s1'), neu('m1'), neu('broken')]
+
+        let r1 = await run(env, { funGetCurrent: null, download, failModify: ['m1'], failAdd: ['broken'] })
+        assert.strict.deepEqual(r1.calls, ['add:broken', 'modify:m1'])
+        assert.strict.deepEqual([warnsRead(r1.msWarn), warnsRead(r1.msChange)], [[warnRead(2)], [{ type: 'warn', ...warnRead(2) }]])
+        assert.strict.deepEqual(r1.snapCur, { ...toFiles(itemsOld), ...others })
+        //warn位於取得前次數據之階段內
+        let evs = _.map(_.filter(r1.msChange, (v) => v.event === 'proc-callfun-getCurrent' || v.event === 'read-data-from-current'), (v) => `${v.type}:${v.msg}`)
+        assert.strict.deepEqual(evs, ['info:start...', `warn:${warnRead(2).msg}`, 'info:done'])
+
+        let r2 = await run(env, { funGetCurrent: null, download })
+        assert.strict.deepEqual([r2.calls, warnsRead(r2.msWarn)], [['add:broken', 'modify:m1'], [warnRead(2)]])
+        assert.strict.deepEqual([r2.snapCur, fs.existsSync(`${env.fdDwCurrent}/sub`)], [{ ...toFiles(download), 's1.json': txtSame }, false])
+
+        let r3 = await run(env, { funGetCurrent: null, download })
+        assert.strict.deepEqual([r3.calls, warnsRead(r3.msChange)], [[], []])
+
+        //只有1個無效之數據檔時亦發出
+        fs.writeFileSync(`${env.fdDwCurrent}/broken.json`, '', 'utf8')
+        let r4 = await run(env, { funGetCurrent: null, download })
+        assert.strict.deepEqual([r4.calls, warnsRead(r4.msWarn), r4.snapCur], [['add:broken'], [warnRead(1)], r2.snapCur])
+    })
+
+    it('未給funGetCurrent而讀取前次數據失敗(占用、無法列舉、第1層有連結)時, 本輪取消而不當成沒有前次數據, 訊息固定, 有系統錯誤碼者帶code', async function() {
+        let cases = [
+            { name: 'read', fun: 'readFileSync', code: 'EBUSY', msg: 'failed to read fdDwCurrent' },
+            { name: 'list', fun: 'readdirSync', code: 'EACCES', msg: 'failed to list fdDwCurrent' },
+            { name: 'link', fun: null, msg: 'invalid fdDwCurrent: must not contain a symbolic link or junction' },
+        ]
+        for (let c of cases) {
+            let env = getEnv(`defaultFail-${c.name}`)
+            putCurrent(env)
+            let snapBefore = snap(env.fdDwCurrent)
+            let fp = c.name === 'read' ? `${env.fdDwCurrent}/m1.json` : env.fdDwCurrent
+            let link = `${env.fdDwCurrent}/linked`
+            if (c.name === 'link') {
+                fs.mkdirSync(`${env.fd}/real`)
+                fs.symlinkSync(path.resolve(`${env.fd}/real`), link, 'junction')
+            }
+            let ori = c.fun ? fs[c.fun] : null
+            let hit = 0
+            let r = null
+            try {
+                //只於取得前次數據之階段遭拒
+                r = await run(env, {
+                    funGetCurrent: null,
+                    hookEv: (ev) => {
+                        ev.on('change', (v) => {
+                            if (ori && v.event === 'proc-callfun-getCurrent') {
+                                let deny = (...args) => {
+                                    if (_.isString(args[0]) && path.resolve(args[0]) === path.resolve(fp)) {
+                                        hit++
+                                        throw Object.assign(new Error(`${c.code}: mock ${args[0]}`), { code: c.code })
+                                    }
+                                    return ori.apply(fs, args)
+                                }
+                                fs[c.fun] = v.msg === 'start...' ? deny : ori
+                            }
+                            if (v.event === 'end' && fs.existsSync(link)) {
+                                fs.rmdirSync(link) //只移除連結本身, 供其後列出資料夾內容
+                            }
+                        })
+                    },
+                })
+            }
+            finally {
+                if (ori) {
+                    fs[c.fun] = ori
+                }
+                if (fs.existsSync(link)) {
+                    fs.rmdirSync(link)
+                }
+            }
+            assert.ok(!ori || hit > 0, `${c.name}: 替身須實際被呼叫`)
+            assert.strict.deepEqual([r.calls, r.resEnd.msgCancel], [[], 'error at proc-callfun-getCurrent'], c.name)
+            let es = _.filter(r.msError, (v) => v.event === 'proc-callfun-getCurrent')
+            assert.strict.deepEqual(es, [{ event: 'proc-callfun-getCurrent', ...(c.code ? { code: c.code } : {}), msg: c.msg }], c.name)
+            assert.strict.deepEqual(snap(env.fdDwCurrent), snapBefore, c.name)
+        }
     })
 
     it('Windows上冒號之主鍵值不操作他檔之資料流: 不搬入、不刪除, 本輪不因此報錯', async function() {
@@ -951,8 +1234,9 @@ describe('syncCurrent', function() {
         let r = await run(env, { funDownload, funGetCurrent, failAdd: ['aFail'] })
         assert.strict.equal(fs.readFileSync(`${env.fdDwCurrent}/s1.json:x.json`, 'utf8'), 'stream-x')
         assert.strict.deepEqual(r.snapCur, toFiles([old('s1'), neu('a1')]))
-        assert.strict.deepEqual(r.resEnd.success, { add: ['a1', 'ab:c'], modify: [], remove: ['s1.json:x'] })
-        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [2])
+        assert.strict.deepEqual(r.resEnd.success, { add: ['a1'], modify: [], remove: ['s1.json:x'] })
+        assert.strict.deepEqual(idsFailed(r), ['ab:c', 'aFail'])
+        assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [1])
         assert.strict.deepEqual(beforeEndErrors(r.msChange), [])
         assert.strict.equal(r.argsBeforeEnd.length, 1)
     })
@@ -1024,7 +1308,7 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(argsBeforeEnd[0].success, { add: [idAdd], modify: [], remove: [idRem] })
     })
 
-    it('Windows上防抖刪除之主鍵值帶禁用字元時, 待刪標記寫不入而僅該項列failed, 本輪不取消且他項照常', async function() {
+    it('Windows上防抖刪除之主鍵值帶禁用字元(不能作待刪標記之檔名)時, 該項不等待而同輪刪除, 列success.remove並發1筆warn, 他項照常', async function() {
         if (process.platform !== 'win32') {
             this.skip() //非Windows可建立該名稱之標記檔
         }
@@ -1036,9 +1320,14 @@ describe('syncCurrent', function() {
         }
         let r = await run(env, { download, funGetCurrent, timeToleranceRemove: 60000 })
         assert.strict.equal(r.resEnd.msgCancel, '')
-        assert.strict.deepEqual(r.resEnd.failed, [{ id: 'r?2', mode: 'remove', event: 'proc-remove-callfun-remove', msg: 'failed to update task state' }])
-        assert.strict.deepEqual(r.resEnd.success, { add: ['a1'], modify: [], remove: ['r1'] })
-        assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), old('s1')]))
+        assert.strict.deepEqual(r.resEnd.failed, [])
+        assert.strict.deepEqual(r.resEnd.success, { add: ['a1'], modify: [], remove: ['r1', 'r?2'] })
+        assert.strict.deepEqual(r.calls, ['remove:r1', 'remove:r?2', 'add:a1'])
+        assert.strict.deepEqual(_.filter(r.msWarn, (v) => v.event === 'proc-remove-callfun-remove'), [
+            { event: 'proc-remove-callfun-remove', id: 'r?2', msg: 'key value can not be used as a tag file name, removed without waiting' },
+        ])
+        assert.strict.deepEqual(r.snapCur, { ...toFiles([neu('a1')]), 's1.json': txtSame }) //全部成功, 完全同步
+        assert.strict.deepEqual(fs.readdirSync(env.fdTagRemove).length, 1) //只有r1之待刪標記
         assert.strict.equal(r.argsBeforeEnd.length, 1)
     })
 
@@ -1379,13 +1668,14 @@ describe('syncCurrent', function() {
         }
     }
 
-    //longs, 名稱過長之主鍵: 真檔案系統(33000字元, 逾Windows完整路徑上限32767字元與其他平台之名稱上限), 與模擬名稱上限(90個中文字為270位元組, 而字元數未逾255)
+    //longs, 名稱過長之主鍵: 真檔案系統(33000字元, 逾Windows完整路徑上限32767字元與其他平台之名稱上限; <主鍵值>.json逾255字元, 新增項不處理而列failed), 與模擬名稱上限(90個中文字為270位元組, 而字元數未逾255, 故新增項照常處理)
     let longs = [
         {
-            name: '真檔案系統, 路徑逾上限',
+            name: '真檔案系統, 路徑逾上限, 新增項列failed',
             tag: 'longReal',
             idAdd: 'L'.repeat(33000),
             idRemove: 'R'.repeat(33000),
+            isAdded: false,
             wrap: async(fun) => ({ r: await fun(), num: null }),
         },
         {
@@ -1393,11 +1683,12 @@ describe('syncCurrent', function() {
             tag: 'long255',
             idAdd: '長'.repeat(90),
             idRemove: '刪'.repeat(90),
+            isAdded: true,
             wrap: withNameLimit,
         },
     ]
     _.each(longs, (c) => {
-        it(`逐項搬移時主鍵過長(${c.name})者, 計入找不到數據檔之warn而不視為失敗, funBeforeEnd每輪照常被呼叫, 其餘項照常搬移`, async function() {
+        it(`逐項搬移時主鍵過長(${c.name})者, 已處理者計入找不到數據檔之warn而不視為搬移失敗, funBeforeEnd每輪照常被呼叫, 其餘項照常搬移`, async function() {
             let env = getEnv(c.tag)
             putCurrent(env)
 
@@ -1425,9 +1716,11 @@ describe('syncCurrent', function() {
             for (let i of [1, 2]) {
                 let { r, num } = await c.wrap(() => run(env, { funDownload, funGetCurrent, failModify: ['m2'] }))
                 assert.ok(num === null || num > 0, `round ${i}: the limit is not reached`)
-                assert.ok(_.includes(r.resEnd.success.add, c.idAdd) && _.includes(r.resEnd.success.remove, c.idRemove), `round ${i}: both keys are processed`)
+                assert.ok(_.includes(r.resEnd.success.remove, c.idRemove), `round ${i}: the removed key is processed`)
+                assert.strict.equal(_.includes(r.resEnd.success.add, c.idAdd), c.isAdded, `round ${i}: the added key`)
+                assert.strict.equal(_.includes(idsFailed(r), c.idAdd), !c.isAdded, `round ${i}: the added key`)
                 assert.strict.deepEqual(r.snapCur, toFiles([neu('a1'), neu('a2'), neu('m1'), old('m2'), old('s1')]))
-                assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [2])
+                assert.strict.deepEqual(_.map(warnsMove(r.msWarn), 'num'), [c.isAdded ? 2 : 1])
                 assert.strict.deepEqual(_.map(beforeEndErrors(r.msChange), 'msg'), [])
                 assert.strict.equal(r.argsBeforeEnd.length, 1)
             }
@@ -1700,6 +1993,45 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(linesFailed(r), [])
     })
 
+    it('srLog之各函數於每筆紀錄只取一次並以取得者呼叫, 建構時不預先取用: 取用器與建構後換上之函數皆照常', async function() {
+
+        //srLog, 各函數由取用器提供, 取用時計次, 並驗呼叫時之this
+        let reads = { info: 0, warn: 0, error: 0 }
+        let got = { info: 0, warn: 0, error: 0 }
+        let srLog = {}
+        _.each(_.keys(reads), (level) => {
+            Object.defineProperty(srLog, level, {
+                enumerable: true,
+                get: () => {
+                    reads[level]++
+                    return function(o) {
+                        assert.ok(this === srLog, 'this須為srLog')
+                        got[level]++
+                    }
+                },
+            })
+        })
+        let r = await runWarn('srLogGetter', { srLog })
+        assertRoundDone(r)
+        assert.ok(got.info > 0 && got.warn > 0 && got.error > 0, JSON.stringify(got))
+        assert.strict.deepEqual(reads, got)
+        assert.strict.deepEqual(linesFailed(r), [])
+
+        //late, 建構後才換上之紀錄函數, 其後之紀錄交給它
+        let late = []
+        let srLate = { info: () => {} }
+        r = await runWarn('srLogLate', {
+            srLog: srLate,
+            funAfterStart: () => {
+                srLate.info = (o) => {
+                    late.push(o.event)
+                }
+            },
+        })
+        assertRoundDone(r)
+        assert.ok(late.includes('proc-callfun-download'), late.join())
+    })
+
     _.each([{ name: '僅提供info', srLog: { info: () => {} } }, { name: '為null', srLog: null }], (c, k) => {
         it(`srLog${c.name}時, 不呼叫warn亦不輸出失效訊息`, async function() {
             let r = await runWarn(`warnNone${k}`, { srLog: c.srLog })
@@ -1878,6 +2210,29 @@ describe('syncCurrent', function() {
                 assert.strict.deepEqual(_.map(linesFailed(r), 0), ['change listener failed'])
                 assertNoSecret(msError)
             })
+        })
+    })
+
+    //監聽函數之錯誤紀錄: 原錯誤之httpStatus為整數者與code並列帶出, 其餘不帶亦不轉型
+    _.each([
+        { name: '整數與字串代碼', err: { code: 'EHTTP', httpStatus: 503 }, exp: { code: 'EHTTP', httpStatus: 503 } },
+        { name: '整數0而無代碼', err: { httpStatus: 0 }, exp: { httpStatus: 0 } },
+        { name: '數字字串', err: { httpStatus: '503' }, exp: {} },
+        { name: '小數', err: { httpStatus: 503.5 }, exp: {} },
+        { name: 'null', err: { httpStatus: null }, exp: {} },
+    ], (c, k) => {
+        it(`change監聽函數拋錯且錯誤之httpStatus為${c.name}時, srLog.error之紀錄${_.has(c.exp, 'httpStatus') ? '帶' : '不帶'}httpStatus`, async function() {
+            let { srLog, msError } = genSrLogRec()
+            let r = await runWarn(`listenerHttp_${k}`, {
+                srLog,
+                hookEv: (ev) => {
+                    onMove(ev, () => {
+                        throw Object.assign(new Error('mock listener'), c.err)
+                    })
+                },
+            })
+            assertRoundDone(r)
+            assert.strict.deepEqual(recListener(msError), [{ ...recListenerOf('change', 'mock listener'), ...c.exp }])
         })
     })
 

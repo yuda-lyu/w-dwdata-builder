@@ -12,7 +12,7 @@ A builder for download data.
 比對新舊下載數據並驅動新增、變更與刪除任務之建構器
 
 ## 何時用 / 不適用
-- 適用:定期抓取清單型數據(下載與讀取前次數據由自給之 `funDownload`、`funGetCurrent` 實作,兩者必給),只對新增、變更與刪除之項呼叫 `funAdd`、`funModify`、`funRemove`
+- 適用:定期抓取清單型數據(下載由自給之 `funDownload` 實作,必給;前次數據預設由 `fdDwCurrent` 讀回,存於他處者自給 `funGetCurrent`),只對新增、變更與刪除之項呼叫 `funAdd`、`funModify`、`funRemove`
 - 適用:某項處理失敗時其餘項照常處理,失敗與未處理之項下輪重試
 - 適用:前次數據以檔案保存於 `fdDwCurrent`(各項為 `<主鍵值>.json`),行程重啟後仍可接續比對
 - 不適用:要現成之來源下載器,FTP/SFTP 檔案請用 w-dwdata-ftp,臺灣中央氣象署地震資料請用 w-dwdata-tweq、w-dwdata-tweqmp 或 w-dwdata-tweqod
@@ -27,6 +27,9 @@ A builder for download data.
 | 名稱 | 參數 | 說明 |
 | --- | --- | --- |
 | WDwdataBuilder | [opt], [opt.keyId], [opt.fdTagRemove], [opt.fdDwAttime], [opt.fdDwCurrent], [opt.fdTaskCpActualSrc], [opt.fdTaskCpSrc], [opt.srLog], [opt.useShowLog], [opt.funDownload], [opt.funGetCurrent], [opt.funAdd], [opt.funModify], [opt.funRemove], [opt.funAfterStart], [opt.funBeforeEnd], [opt.timeToleranceRemove] | 基於檔案之下載數據變更驅動任務建構器 |
+| genIsCaseDup |  | 產生判定函數，依序傳入一份清單之各名稱，判定是否與較前之另一名稱僅大小寫不同 |
+| isIdName | id | 判定主鍵值可否作為單一檔名與資料夾名 |
+| readDataItems | fd, name, keyId | 讀取資料夾第1層之數據檔&lt;主鍵值>.json |
 
 <!-- wpt:api:end -->
 
@@ -108,32 +111,6 @@ let funDownload = async() => {
     return items
 }
 
-//funGetCurrent
-let funGetCurrent = async() => {
-
-    //vfps
-    let vfps = w.fsTreeFolder(fdDwCurrent, { levelLimit: 1 })
-    // console.log('vfps', vfps)
-
-    //items
-    let items = []
-    _.each(vfps, (v) => {
-
-        //check, 只讀各項之數據檔
-        if (v.isFolder || !_.endsWith(v.name, '.json')) {
-            return
-        }
-
-        let j = fs.readFileSync(v.path, 'utf8')
-        let item = JSON.parse(j)
-
-        items.push(item)
-
-    })
-
-    return items
-}
-
 //funRemove
 let funRemove = async(v) => {
 
@@ -178,7 +155,6 @@ let opt = {
     fdTaskCpActualSrc,
     fdTaskCpSrc,
     funDownload,
-    funGetCurrent,
     funRemove,
     funAdd,
     funModify,
@@ -243,12 +219,6 @@ let opt = {
         }
         return source
     },
-    //funGetCurrent, 讀回前次處理成功之數據, 只讀各項之數據檔
-    funGetCurrent: async() => {
-        return w.fsTreeFolder(fdDwCurrent, { levelLimit: 1 })
-            .filter((v) => !v.isFolder && v.name.endsWith('.json'))
-            .map((v) => JSON.parse(fs.readFileSync(v.path, 'utf8')))
-    },
     funAdd: async(v) => console.log('add', v.id),
     funModify: async(v) => console.log('modify', v.id),
     funRemove: async(v) => console.log('remove', v.id),
@@ -274,7 +244,49 @@ console.log(JSON.stringify(r2))
 // => {"success":{"add":[],"modify":["114116"],"remove":["114115"]},"failed":[],"msgCancel":"","compare":{"numRemove":1,"numAdd":0,"numModify":1,"numSame":0}}
 ```
 
+### 何時須自給 `funGetCurrent`
+不給 `funGetCurrent` 時,前次數據由 `fdDwCurrent` 第 1 層之 `<主鍵值>.json` 讀回,多數情形不必給:
+
+- 其他檔案與子資料夾不讀取.
+- 讀得到而內容無效之檔(不是 JSON、不是一般物件、主鍵值不是非空字串或有限數字、主鍵值與檔名不符)視為沒有該項:本輪下載有該項時以新增重新處理,並發出 1 筆 `warn` 事件 `read-data-from-current`(`num` 為檔數).
+- 讀取失敗(占用、無權限)或第 1 層有連結時,本輪取消,不會當成沒有前次數據而把全部項目判為新增.
+
+下列情形才須自給:
+
+- 前次數據存於他處,例如與使用端資料庫之內容比對.此時 `fdDwCurrent` 仍由本套件更新,但不作比對之依據.
+- 對內容無效之檔另有處置,例如取消該輪而不重新處理.可由 `w-dwdata-builder/src/readDataItems.mjs` 取得同一讀取函數:`readDataItems(fd, name, keyId)` 回傳 `{ items, others, numInvalid }`.
+
+### 主鍵值須能作為檔名與資料夾名
+- `<主鍵值>` 與 `<主鍵值>.json` 皆須為單一檔名(各平台皆用 Windows 之規則:不帶 `/`、`\`、`:`、`< > " | ? *` 與控制字元,結尾不為點或空白,不為 `.` 與 `..`,不為 `nul`、`con` 等保留裝置名),且 `<主鍵值>.json` 不超過 255 字元.
+- 同一份下載清單之主鍵值不得僅大小寫不同.**清單之次序由 `funDownload` 決定,較前之項優先**;`funDownload` 不得寫出較後者之檔,因為在 Windows 上它與較前者為同一個檔案,會覆寫其內容.
+- 不合之新增與變更項不呼叫 `funAdd` 與 `funModify`,列於 `failed`,`error` 事件之 `msg` 為 `invalid primary key value: must be a single file or folder name`,其餘項照常.刪除項不受此限.
+- 來源之主鍵值可能不合者,於 `funDownload` 先編碼(如 `encodeURIComponent` 後再換掉 `*` 與結尾之點)或略過.可由 `w-dwdata-builder/src/isIdName.mjs`(`isIdName(id)`)與 `w-dwdata-builder/src/genIsCaseDup.mjs`(`genIsCaseDup()` 回傳判定函數)取得同一判定.
+
 ## Breaking changes
+
+### Ids must be valid file names, `funGetCurrent` is optional, and links are rejected as data folders
+Applies to the release after 1.1.78. It needs `w-data-scheduler` 1.0.109 or later; its [Breaking changes](https://github.com/yuda-lyu/w-data-scheduler#breaking-changes) apply to this package as well.
+
+- **Ids that cannot be a file or folder name** (`<id>` or `<id>.json` is not a file name by the rules of Windows, for example `a/b`, `a.` or `con`, or `<id>.json` has more than 255 characters), **and ids that differ only by letter case from an earlier item of the downloaded list**
+    - **Before**: `funAdd` or `funModify` was called for such an item, and it was listed in `success`. Most of these items have no data file of their own in `fdDwCurrent`, so they were found as added again in every round.
+    - **After**: `funAdd` and `funModify` are not called. The item is listed in `failed` in every round, and the `error` event has the message `invalid primary key value: must be a single file or folder name`. The other items are processed. The earlier one of two ids that differ only by letter case is processed as usual; the check is a simple one and may also reject a few pairs that the file system can tell apart, such as `ß` and `ẞ`.
+    - Removed items are not checked: `funRemove` is called, so items that an earlier version has accepted can still be removed.
+    - An unchanged item with such an id is not listed in `failed`. In a round whose downloaded list has such an id, the items are applied one by one, and `fdDwCurrent` is not made an exact copy of `fdDwAttime`, even when every item succeeds. The file of that item stays, and so do other files in `fdDwCurrent`; other files in `fdDwAttime` are not copied.
+- **`funGetCurrent`**
+    - **Before**: it had to be given.
+    - **After**: when it is not given (`undefined` or `null`), the `.json` files in `fdDwCurrent` are read. A value that is not a function is still rejected.
+- **`fdDwAttime` or `fdDwCurrent` that is itself a symbolic link or a junction**
+    - **Before**: it was accepted, but after rounds in which every item succeeded, `fdDwCurrent` was not updated (a link as `fdDwAttime`) or kept the files of the removed items (a link as `fdDwCurrent`). The same differences were then processed again in every round.
+    - **After**: the returned promise is rejected with `invalid <name>: must not be a symbolic link or junction`, before any folder is created. When the system cannot tell the kind of the path, it is rejected with `invalid <name>: can not be created or used as a folder` and the system error code. A link in a parent folder and links as the other three folders are still accepted.
+- **`listener-error` records** (`srLog.error`) have `httpStatus` when the error of the listener has an integer `httpStatus`, next to `code`.
+- **`srLog`**: each function is read once per record. Before, it was read twice, so a getter could return something else when it was called.
+- **From `w-data-scheduler`**, with `timeToleranceRemove > 0`: a removed item whose id cannot be a file name is removed without waiting and is listed in `success.remove`, with one `warn` event. Before, it was listed in `failed` with `failed to update task state` in every round.
+- **Migration**
+    - Encode or skip such ids in `funDownload`, and do not write the data file of the later one of two ids that differ only by letter case. When you change the ids, the items appear as removed and added again.
+    - If your own code skips such ids already, you can use `w-dwdata-builder/src/isIdName.mjs` and `w-dwdata-builder/src/genIsCaseDup.mjs` instead.
+    - Remove your `funGetCurrent` if it only reads the files in `fdDwCurrent`.
+    - Give the real path of `fdDwAttime` and `fdDwCurrent`, or put the link at their parent folder.
+    - Allow the extra `httpStatus` field if you compare whole records.
 
 ### Comparison numbers in the round result, and the same id rules on every system
 Applies to the release after 1.1.77. It needs `w-data-scheduler` 1.0.108 or later; its [Breaking changes](https://github.com/yuda-lyu/w-data-scheduler#breaking-changes) apply to this package as well.
@@ -282,7 +294,7 @@ Applies to the release after 1.1.77. It needs `w-data-scheduler` 1.0.108 or late
 - **Round result** (the argument of `funBeforeEnd` and of the `end` listeners): it has the additional field `compare`, the numbers found by the comparison, `{ numRemove, numAdd, numModify, numSame }`. It is `null` when the round ended before the comparison was complete.
 - **Ids that cannot be a file name** (used when successful items are applied one by one)
     - **Before**: the rules of the running platform were used. On systems other than Windows, ids with `: < > " | ? *` or control characters were applied. Reserved device names of Windows, such as `nul` or `con`, were applied on every system.
-    - **After**: the rules of Windows are used on every system, including the reserved device names. Such an item stays in `success`, is not applied, and is counted by the `warn` event `move-data-to-current` (`num`).
+    - **After**: the rules of Windows are used on every system, including the reserved device names. Such an item stays in `success`, is not applied, and is counted by the `warn` event `move-data-to-current` (`num`). Later versions list added and changed items of this kind in `failed`, see above.
 - **`funAfterStart` and `funBeforeEnd` that return a thenable** (an object with a `then` function that is not a native promise, such as a query object of a database library)
     - **Before**: the round went on without waiting for it, and an error of it was lost.
     - **After**: it is awaited like a promise. An error cancels the round (`funAfterStart`) or is reported as an `error` event of `proc-callfun-beforeEnd` (`funBeforeEnd`).
@@ -295,7 +307,8 @@ Applies to the release after 1.1.76.
     - **Before**: the data file in `fdDwCurrent` was overwritten in place. When the copy failed (for example the disk was full), its previous content was lost or cut off. When a link was at that path, the content was written to the target of the link.
     - **After**: the content is written to a temporary file in `fdDwCurrent` (its name ends with `.tmp`), which is then renamed to `<id>.json`, as in a round where every item succeeds. When the copy fails, the previous content is kept and the temporary file is removed.
     - The copy now fails when a link is at the path of the data file and, on Windows, when another program keeps the data file open (after retries of about 0.3 seconds) or when it is a read-only file that has other hard links. Such an item is reported like any other failed copy: an `error` event of `proc-callfun-beforeEnd` with `failed to copy data file to fdDwCurrent`, and `funBeforeEnd` is not called. The other items are applied.
-    - If the process is ended during a copy, the temporary file can stay in `fdDwCurrent` until the next round in which every item succeeds.
+    - If the process is ended during a copy, the temporary file can stay in `fdDwCurrent` until the next round that finds a difference and processes every item successfully.
+    - The data file is a new file after the copy. This is the cost of never leaving a file that is cut off: do not rely on attributes of the previous file, such as its permissions, owner, creation time or other hard links. On systems other than Windows, a read-only data file is replaced as well.
 - **Removing listeners from the returned object** (for example `ev.removeAllListeners('change')`)
     - **Before**: rounds in which every item succeeded then applied the items one by one, so other files in `fdDwCurrent` were neither updated nor deleted.
     - **After**: `fdDwCurrent` is made an exact copy of `fdDwAttime`, no matter which listeners are present.
@@ -406,7 +419,8 @@ Before `funBeforeEnd` is called, `fdDwCurrent` is updated from the result of the
 ```
 
 - **Migration**:
-    - Store the data of each item as its own file `<id>.json` (`<id>` is the value of `keyId`) at the first level of `fdDwAttime`, containing only that item, as in the example above. In a round with failed or unprocessed items, a successful item without such a file (or whose id contains a path separator) is not applied; the `warn` event `move-data-to-current` reports how many (`num`), and the next round compares them again. With other layouts, such as all items in one file, `fdDwCurrent` is only updated in a round where every item succeeded.
+    - Store the data of each item as its own file `<id>.json` (`<id>` is the value of `keyId`) at the first level of `fdDwAttime`, containing only that item, as in the example above. In a round with failed or unprocessed items, a successful item without such a file (or whose id contains a path separator) is not applied; the `warn` event `move-data-to-current` reports how many (`num`), and the next round compares them again. With other layouts, such as all items in one file, `fdDwCurrent` is only updated in a round where every item succeeded. In such a round the whole folder is synchronized and single files are not checked, so `funDownload` must throw when the file of a returned item could not be written.
+    - Give every builder its own five folders. Two builders in the same working directory that both use the defaults remove the records and files of each other.
     - Empty `fdDwAttime` in `funDownload` before writing, as in the example above; this package does not empty it. A file left from an earlier round is copied to `fdDwCurrent` with the rest after a fully successful round, so an item that is gone is found as removed again in every round, and is not built again when it comes back.
     - `funAdd`, `funModify` and `funRemove` must be safe to call again.
     - Do not expect `fdDwCurrent` to equal `fdDwAttime` after every round, and treat an item as done only when it is in `success`.

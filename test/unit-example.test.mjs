@@ -7,7 +7,7 @@ import assert from 'assert/strict'
 
 
 //公開之範例(README之Example與用法、src之JSDoc、g.mjs)照抄即可執行, 且寫法合於文件所要求者(sgud/rule R-EX-01):
-//  輸出與範例內註解所列者相同; funDownload寫入前清空fdDwAttime; funGetCurrent只讀各項之.json檔; 建構被拒時得到原錯誤
+//  輸出與範例內註解所列者相同; funDownload寫入前清空fdDwAttime; 不給funGetCurrent, 次輪依fdDwCurrent之數據檔判為無差異; 建構被拒時得到原錯誤
 //  各案把範例原文取出, 只改本套件之匯入路徑, 於各自之空資料夾以子行程執行
 describe('example', function() {
 
@@ -63,15 +63,18 @@ describe('example', function() {
         return _.map(_.filter(code.split('\n'), (s) => s.startsWith(pre)), (s) => s.slice(pre.length))
     }
 
-    //probe, 接於範例之後之檢查: 該輪結束後, 於兩資料夾放入非本輪各項之檔案與資料夾, 再呼叫範例之兩函數
-    let probe = (funDownload, funGetCurrent) => `
+    //probe, 接於範例之後之檢查: 該輪結束後, 於兩資料夾放入非本輪各項之檔案與資料夾, 再呼叫範例之funDownload, 並以同一opt再執行一輪
+    let probe = (funDownload) => `
         fs.writeFileSync(fdDwAttime + '/114000.json', '{"id":"114000"}', 'utf8')
         await ${funDownload}()
+        let namesProbe = fs.readdirSync(fdDwAttime)
         fs.mkdirSync(fdDwCurrent + '/sub.json')
         fs.writeFileSync(fdDwCurrent + '/meta.txt', 'meta', 'utf8')
-        let itemsProbe = await ${funGetCurrent}()
-        console.log('PROBE' + JSON.stringify([fs.readdirSync(fdDwAttime), itemsProbe.map((v) => v.id)]))
+        let evProbe = await WDwdataBuilder(opt)
+        let resProbe = await new Promise((resolve) => evProbe.on('end', resolve))
+        console.log('PROBE' + JSON.stringify([namesProbe, 'funGetCurrent' in opt, resProbe.msgCancel, resProbe.compare]))
     `
+    let compareSame = (n) => ({ numRemove: 0, numAdd: 0, numModify: 0, numSame: n })
     let readProbe = (r) => {
         assert.deepEqual([r.code, r.stderr], [0, ''])
         return JSON.parse(r.stdout.split('PROBE')[1])
@@ -88,10 +91,10 @@ describe('example', function() {
             assert.deepEqual(r.stdout.trimEnd().split('\n'), exp)
         })
 
-        it(`${name}: funDownload寫入前清空fdDwAttime, funGetCurrent略過資料夾與非.json檔`, async function() {
+        it(`${name}: funDownload寫入前清空fdDwAttime, 不給funGetCurrent而次輪判為無差異`, async function() {
             let wait = `\nawait new Promise((resolve) => ev.on('end', resolve))\n`
-            let r = await run(`probe-${k}`, examples[name]() + wait + probe('funDownload', 'funGetCurrent'))
-            assert.deepEqual(readProbe(r), [['114115.json', '114116.json'], ['114115', '114116']])
+            let r = await run(`probe-${k}`, examples[name]() + wait + probe('funDownload'))
+            assert.deepEqual(readProbe(r), [['114115.json', '114116.json'], false, 'no difference', compareSame(2)])
         })
 
         it(`${name}: 建構被拒時以原錯誤結束, 不另生TypeError`, async function() {
@@ -114,9 +117,20 @@ describe('example', function() {
         assert.deepEqual(r.stdout.trimEnd().split('\n'), exp)
     })
 
-    it('README之用法: funDownload寫入前清空fdDwAttime, funGetCurrent略過資料夾與非.json檔', async function() {
-        let r = await run('usage-probe', codeOfReadme('\n## 用法') + probe('opt.funDownload', 'opt.funGetCurrent'))
-        assert.deepEqual(readProbe(r), [['114116.json'], ['114116']])
+    it('README之用法: funDownload寫入前清空fdDwAttime, 不給funGetCurrent而次輪判為無差異', async function() {
+        let r = await run('usage-probe', codeOfReadme('\n## 用法') + probe('opt.funDownload'))
+        assert.deepEqual(readProbe(r), [['114116.json'], false, 'no difference', compareSame(1)])
+    })
+
+    //暫存檔移除時點於各文件須為同一句, 且只述於完全同步(有差異且全部成功之輪)移除
+    it('README、JSDoc與規則帳本所述之暫存檔移除時點相同', function() {
+        let zh = '可能留下暫存檔,於下一次有差異且全部處理成功之輪(完全同步)移除'
+        assert.ok(read('./src/WDwdataBuilder.mjs').replaceAll('，', ',').includes(zh))
+        let fnsRule = _.filter(fs.readdirSync('./sgud/rule'), (fn) => /^rulebook.*\.md$/.test(fn)) //帳本可能分冊, 合併比對
+        assert.ok(_.map(fnsRule, (fn) => read(`./sgud/rule/${fn}`)).join('\n').includes(zh))
+        let en = 'the temporary file can stay in `fdDwCurrent` until the next round that finds a difference and processes every item successfully'
+        assert.ok(read('./README.md').includes(en))
+        assert.ok(!read('./README.md').includes('until the next round in which every item succeeds'))
     })
 
     //監聽函數之reject已由依賴攔截並通報(行為見unit-syncCurrent之async監聽函數各案), 文件不得仍寫不攔截

@@ -1,5 +1,6 @@
 import fs from 'fs'
 import path from 'path'
+import { spawnSync } from 'child_process'
 import _ from 'lodash-es'
 import w from 'wsemi'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
@@ -9,7 +10,7 @@ import WDwdataBuilder from '../src/WDwdataBuilder.mjs'
 
 //選項讀取與資料夾關係(sgud/rule R-OPT-01~03):
 //  選項經getOptReader讀取(只讀自有屬性), 給了而無效即reject; 檢測全部通過後才建立資料夾;
-//  五個資料夾任兩個相同或互相包含即reject; 本套件建立之資料夾建不起來即reject
+//  五個資料夾任兩個相同或互相包含即reject; fdDwAttime與fdDwCurrent本身為連結即reject; 本套件建立之資料夾建不起來即reject
 describe('opt', function() {
 
     //fdRoot, 各案使用獨立資料夾, 並以該資料夾為工作目錄執行, 使預設之相對路徑資料夾落於其內
@@ -40,11 +41,13 @@ describe('opt', function() {
     let msgOverlap = 'invalid working folders: they must not be the same or contain one another'
     let msgReal = 'invalid working folders: they must be paths whose real location can be read'
     let msgFolder = (k) => `invalid ${k}: can not be created or used as a folder`
+    let msgLink = (k) => `invalid ${k}: must not be a symbolic link or junction`
     let msgOptObj = 'invalid opt: must be a readable object'
 
     let keysFd = ['fdTagRemove', 'fdDwAttime', 'fdDwCurrent', 'fdTaskCpActualSrc', 'fdTaskCpSrc']
     let keysFdMade = ['fdDwAttime', 'fdDwCurrent', 'fdTaskCpActualSrc', 'fdTaskCpSrc']
-    let keysFunReq = ['funDownload', 'funGetCurrent', 'funAdd', 'funModify', 'funRemove']
+    let keysFdNoLink = ['fdDwAttime', 'fdDwCurrent']
+    let keysFunReq = ['funDownload', 'funAdd', 'funModify', 'funRemove']
     let keysFunOpt = ['funAfterStart', 'funBeforeEnd']
 
     let defNames = {
@@ -247,7 +250,7 @@ describe('opt', function() {
             assert.strict.deepEqual(fs.readdirSync(fd), [])
         })
 
-        it('五個必須之函數給同步函數時照常', async function() {
+        it('各必須之函數與funGetCurrent給同步函數時照常', async function() {
             let fd = getCase('reqSync')
             let added = []
             await inCwd(fd, () => run(base({
@@ -267,6 +270,23 @@ describe('opt', function() {
                 it(`${k}為${name}時reject且不建立資料夾`, async function() {
                     await expectReject(`req-${k}-${name}`, base({ [k]: v }), msgFun(k))
                 })
+            })
+        })
+
+        //funGetCurrent, 可不給(改讀fdDwCurrent之數據檔), 給了而非函數仍reject, 不得視為未給
+        _.each([['未給', undefined], ['null', null]], ([name, v]) => {
+            it(`funGetCurrent為${name}時照常, 以fdDwCurrent之數據檔為前次數據`, async function() {
+                let fd = getCase(`getCurrentNone-${name}`)
+                fs.mkdirSync(path.join(fd, '_dwCurrent'))
+                fs.writeFileSync(path.join(fd, '_dwCurrent', 'b.json'), '{"id":"b"}', 'utf8')
+                let removed = await inCwd(fd, () => runRemove({ funGetCurrent: v }))
+                assert.strict.deepEqual(removed, ['b'])
+                assert.strict.deepEqual(fs.readdirSync(fd).sort(), defMade)
+            })
+        })
+        _.each([['數字', 1], ['字串', 'fn'], ['布林', false], ['空字串', ''], ['物件', {}], ['陣列', []]], ([name, v]) => {
+            it(`funGetCurrent為${name}時reject且不建立資料夾`, async function() {
+                await expectReject(`getCurrentBad-${name}`, base({ funGetCurrent: v }), msgFun('funGetCurrent'))
             })
         })
 
@@ -623,6 +643,125 @@ describe('opt', function() {
 
     })
 
+    describe('資料夾本身為連結', function() {
+
+        //mkMount, 建立掛載點型junction(指向磁碟區GUID路徑, 僅Windows, 不需系統管理員), 其lstat回報為資料夾而非符號連結; 建不成者回傳false
+        let mkMount = (target, link) => {
+            let root = path.parse(target).root
+            let r = process.platform === 'win32' ? spawnSync('mountvol', [root, '/L'], { windowsHide: true, encoding: 'utf8', timeout: 10000 }) : {}
+            let vol = String(r.stdout || '').trim()
+            if (!vol.startsWith('\\\\?\\Volume{')) {
+                return false
+            }
+            fs.symlinkSync(`${vol}${target.slice(root.length)}`, link, 'junction')
+            let st = fs.lstatSync(link)
+            assert.ok(st.isDirectory() && !st.isSymbolicLink(), '未建出掛載點型junction')
+            return true
+        }
+
+        //forms, 指向同一連結之各種路徑寫法
+        let forms = {
+            '相對路徑': () => './link',
+            '結尾有分隔字元': () => './link/',
+            '絕對路徑': (fd) => path.join(fd, 'link'),
+            '絕對路徑且結尾有分隔字元': (fd) => `${path.join(fd, 'link')}${path.sep}`,
+            '含回上層之段': () => './x/../link',
+        }
+
+        //expectLinkRejected, 案例資料夾內已有real(內含keep.txt)與連結link, 以link之各寫法建構皆須reject, 連結與其目標不變, 不建立任何資料夾
+        let expectLinkRejected = async (fd, k) => {
+            for (let name of _.keys(forms)) {
+                let err = await inCwd(fd, () => tryBuild(base({ [k]: forms[name](fd) })))
+                assert.strict.deepEqual([err && err.message, err && err.code], [msgLink(k), undefined], name)
+                assert.strict.deepEqual([fs.readdirSync(fd).sort(), fs.readdirSync(path.join(fd, 'real'))], [['link', 'real'], ['keep.txt']], name)
+            }
+        }
+        let getLinkCase = (tag) => {
+            let fd = getCase(tag)
+            fs.mkdirSync(path.join(fd, 'real'))
+            fs.writeFileSync(path.join(fd, 'real', 'keep.txt'), 'keep', 'utf8')
+            return fd
+        }
+
+        _.each(keysFdNoLink, (k) => {
+
+            it(`${k}本身為連結(各種路徑寫法)時reject固定訊息, 不建立任何資料夾, 連結與其目標不變`, async function() {
+                let fd = getLinkCase(`link-${k}`)
+                let link = path.join(fd, 'link')
+                fs.symlinkSync(path.join(fd, 'real'), link, 'junction')
+                await expectLinkRejected(fd, k)
+                assert.ok(fs.lstatSync(link).isSymbolicLink())
+                fs.rmdirSync(link)
+            })
+
+            it(`${k}本身為掛載點型junction時reject固定訊息, 不建立任何資料夾, 連結與其目標不變`, async function() {
+                let fd = getLinkCase(`linkMount-${k}`)
+                let link = path.join(fd, 'link')
+                if (!mkMount(path.join(fd, 'real'), link)) {
+                    this.skip() //僅Windows可建掛載點型junction
+                }
+                try {
+                    await expectLinkRejected(fd, k)
+                }
+                finally {
+                    fs.rmdirSync(link)
+                }
+                assert.strict.deepEqual(fs.readdirSync(path.join(fd, 'real')), ['keep.txt'])
+            })
+
+            it(`${k}本身為連結而路徑以分隔字元結尾時, 於lstat遇結尾分隔字元即跟進連結之系統(Windows以外)亦reject`, async function() {
+                let fd = getLinkCase(`linkFollow-${k}`)
+                let link = path.join(fd, 'link')
+                fs.symlinkSync(path.join(fd, 'real'), link, 'junction')
+                let ori = fs.lstatSync
+                fs.lstatSync = (p, ...args) => {
+                    let isTail = _.isString(p) && /[\\/]$/.test(p) && path.resolve(p) === link
+                    return isTail ? fs.statSync(p, ...args) : ori.call(fs, p, ...args)
+                }
+                try {
+                    assert.ok(!fs.lstatSync(`${link}/`).isSymbolicLink() && fs.lstatSync(link).isSymbolicLink(), '替身未生效')
+                    await expectLinkRejected(fd, k)
+                }
+                finally {
+                    fs.lstatSync = ori
+                }
+                fs.rmdirSync(link)
+            })
+
+        })
+
+        it('fdDwAttime與fdDwCurrent之上層為連結時照常(尚不存在者建立於連結目標內)', async function() {
+            let fd = getLinkCase('linkParent')
+            let link = path.join(fd, 'link')
+            fs.symlinkSync(path.join(fd, 'real'), link, 'junction')
+            await inCwd(fd, () => run(base({ fdDwAttime: './link/a', fdDwCurrent: './link/b' })))
+            assert.strict.deepEqual(fs.readdirSync(path.join(fd, 'real')).sort(), ['a', 'b', 'keep.txt'])
+            fs.rmdirSync(link)
+        })
+
+        _.each(_.difference(keysFd, keysFdNoLink), (k) => {
+            it(`${k}本身為連結時照常`, async function() {
+                let fd = getLinkCase(`linkOk-${k}`)
+                let link = path.join(fd, 'link')
+                fs.symlinkSync(path.join(fd, 'real'), link, 'junction')
+                await inCwd(fd, () => run(base({ [k]: './link' })))
+                assert.ok(fs.lstatSync(link).isSymbolicLink())
+                fs.rmdirSync(link)
+                assert.ok(fs.readdirSync(path.join(fd, 'real')).includes('keep.txt'))
+            })
+        })
+
+        it('fdDwCurrent本身為連結且與他夾互相包含時, 先回報資料夾關係', async function() {
+            let fd = getLinkCase('linkOverlap')
+            let link = path.join(fd, 'link')
+            fs.symlinkSync(path.join(fd, 'real'), link, 'junction')
+            let err = await inCwd(fd, () => tryBuild(base({ fdDwCurrent: './link', fdTaskCpSrc: './real/task' })))
+            assert.strict.deepEqual(err.message, msgOverlap)
+            fs.rmdirSync(link)
+        })
+
+    })
+
     describe('資料夾建不起來', function() {
 
         //catchBuild, 建構之錯誤與funDownload呼叫次數
@@ -675,19 +814,16 @@ describe('opt', function() {
 
         })
 
-        //既有資料夾以跟進連結之stat判定(prepFolder), 不依lstat: 現行於建構時不取其lstat, 故只驗替身確有作用而不驗次數; 改以lstat判定者此案轉紅
-        it('既有資料夾之lstat一時遭拒時不因此reject', async function() {
-            let fd = getCase('denied-lstat')
-            let target = path.join(fd, 'exist')
-            fs.mkdirSync(target)
-            await inCwd(fd, async () => {
-                let ev = await withPatch(['lstatSync'], (p) => p === target, 'EACCES', () => {
-                    assert.throws(() => fs.lstatSync(target), { code: 'EACCES' })
-                    return WDwdataBuilder(base({ fdDwAttime: './exist' }))
-                })
-                await new Promise((resolve) => ev.on('end', resolve))
+        //種類無從判定者不得當成不是連結而放行; 兩任務紀錄夾由排程器於建構時同樣拒絕
+        _.each(keysFdNoLink, (k) => {
+            it(`${k}之種類無從判定(lstat遭拒)時reject固定訊息, 系統錯誤碼於code, 不建立任何資料夾`, async function() {
+                let fd = getCase(`denied-kind-${k}`)
+                let target = path.join(fd, 'exist')
+                fs.mkdirSync(target)
+                let { err, n } = await withPatch(['lstatSync'], (p) => p === target, 'EACCES', () => catchBuild(fd, { [k]: './exist' }))
+                assert.strict.deepEqual([err.message, err.code, Object.keys(err), n], [msgFolder(k), 'EACCES', ['code'], 0])
+                assert.strict.deepEqual(fs.readdirSync(fd), ['exist'])
             })
-            assert.ok(fs.statSync(target).isDirectory())
         })
 
         it('既有資料夾之stat遭拒(無從判定是否與他夾為同一處)時reject, 不得當成沒有重疊', async function() {

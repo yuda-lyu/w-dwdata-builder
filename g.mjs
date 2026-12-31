@@ -67,32 +67,6 @@ let funDownload = async() => {
     return items
 }
 
-//funGetCurrent
-let funGetCurrent = async() => {
-
-    //vfps
-    let vfps = w.fsTreeFolder(fdDwCurrent, { levelLimit: 1 })
-    // console.log('vfps', vfps)
-
-    //items
-    let items = []
-    _.each(vfps, (v) => {
-
-        //check, 只讀各項之數據檔
-        if (v.isFolder || !_.endsWith(v.name, '.json')) {
-            return
-        }
-
-        let j = fs.readFileSync(v.path, 'utf8')
-        let item = JSON.parse(j)
-
-        items.push(item)
-
-    })
-
-    return items
-}
-
 //funRemove
 let funRemove = async(v) => {
 
@@ -137,7 +111,6 @@ let opt = {
     fdTaskCpActualSrc,
     fdTaskCpSrc,
     funDownload,
-    funGetCurrent,
     funRemove,
     funAdd,
     funModify,

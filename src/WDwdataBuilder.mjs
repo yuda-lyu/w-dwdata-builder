@@ -1,3 +1,4 @@
+import path from 'path'
 import get from 'lodash-es/get.js'
 import each from 'lodash-es/each.js'
 import size from 'lodash-es/size.js'
@@ -5,6 +6,7 @@ import getOptReader from 'wsemi/src/getOptReader.mjs'
 import isbol from 'wsemi/src/isbol.mjs'
 import isestr from 'wsemi/src/isestr.mjs'
 import isfun from 'wsemi/src/isfun.mjs'
+import isarr from 'wsemi/src/isarr.mjs'
 import fsIsFolder from 'wsemi/src/fsIsFolder.mjs'
 import fsCreateFolder from 'wsemi/src/fsCreateFolder.mjs'
 import fsSyncFolder from 'wsemi/src/fsSyncFolder.mjs'
@@ -18,25 +20,37 @@ import chkFsResult from 'wsemi/src/chkFsResult.mjs'
 import evEmit from 'wsemi/src/evEmit.mjs'
 import getErrorMessage from 'wsemi/src/getErrorMessage.mjs'
 import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
+import readDataItems from './readDataItems.mjs'
+import isIdName from './isIdName.mjs'
+import genIsCaseDup from './genIsCaseDup.mjs'
 
 
 /**
  * 基於檔案之下載數據變更驅動任務建構器
  *
- * 外部調用僅須提供下載數據，並須放置於fdDwAttime，前次數據程序會於結束前自動備份，並放置於fdDwCurrent
+ * 外部調用僅須提供下載數據，並須放置於fdDwAttime，前次數據程序會於結束前自動備份，並放置於fdDwCurrent，未給funGetCurrent時由該處讀回
  *
  * funAdd、funModify、funRemove逐項呼叫，任一項失敗(拋錯或reject)僅該項失敗，其餘項照常處理。結束前依本輪結果(即funBeforeEnd所接收者)更新fdDwCurrent，只讓處理成功之項進入，使處理失敗與未處理之項下輪仍比對出差異而重試：
  * (1) 本輪取消(msgCancel有值，例如funAfterStart、funDownload、funGetCurrent或比對拋錯、無數據、無差異)時不同步；
- * (2) 比對出之項全部處理成功時，將fdDwAttime完全同步至fdDwCurrent；fdDwAttime須只含本輪之項，由funDownload於寫入前自行清空(如下例之fsCleanFolder)，本套件不清空：留有前次檔案者，已移除之項會隨整夾同步回到fdDwCurrent，其後每輪重複判為刪除，再次出現時判為無差異而不重建；
+ * (2) 比對出之項全部處理成功(且下載清單之主鍵值皆可作為檔名，見下方)時，將fdDwAttime完全同步至fdDwCurrent；fdDwAttime須只含本輪之項，由funDownload於寫入前自行清空(如下例之fsCleanFolder)，本套件不清空：留有前次檔案者，已移除之項會隨整夾同步回到fdDwCurrent，其後每輪重複判為刪除，再次出現時判為無差異而不重建；
  * (3) 有處理失敗或未處理之項時，僅逐項搬移處理成功之項：新增與變更項以fdDwAttime/<主鍵值>.json覆蓋fdDwCurrent內同名檔，刪除項移除fdDwCurrent/<主鍵值>.json，其餘檔案維持前次內容。
- * 故各項數據須各自存為第1層之<主鍵值>.json且該檔僅含該項。處理成功而找不到數據檔之項不搬移，下輪依funGetCurrent比對結果再處理，並發出1筆warn事件move-data-to-current(欄位num為項數)。
- * <主鍵值>.json不能作為單一檔名之項亦屬之，且不讀寫刪任何以其組出之路徑：主鍵值帶路徑分隔字元(「/」與「\」)、冒號、< > " | ? *或控制字元者，或為Windows之保留裝置名(如nul、con)者(依wsemi之isFileName，各平台皆用Windows之規則)。
- * 逐項覆蓋與完全同步皆先寫fdDwCurrent內之暫存檔(名稱以.tmp結尾)再改名就位，不留寫到一半之數據檔；fdDwCurrent內該項之數據檔為連結者不經連結寫入其指向，該項屬複製失敗；被其他程式開著者(Windows)重試後仍不能改名亦同。行程中途被終止時可能留下暫存檔，於下一次完全同步移除，故funGetCurrent須只讀.json檔(如下例)。
+ * 故各項數據須各自存為第1層之<主鍵值>.json且該檔僅含該項。(3)之逐項搬移中，處理成功而找不到數據檔之項不搬移，下輪依funGetCurrent比對結果再處理，並發出1筆warn事件move-data-to-current(欄位num為項數)；(2)之完全同步以整夾為準，不逐項核對數據檔，亦不發出此事件，缺數據檔之項於fdDwCurrent之前次檔案隨同步移除，故funDownload回傳之項須皆已寫入數據檔，寫不成者應拋錯。
+ *
+ * 主鍵值須能作為單一檔名與資料夾名：<主鍵值>與<主鍵值>.json皆合於wsemi之isFileName(各平台皆用Windows之規則：不帶路徑分隔字元(「/」與「\」)、冒號、< > " | ? *與控制字元，結尾不為點或空白，不為.與..，不為Windows之保留裝置名如nul、con)，且<主鍵值>.json不超過255字元；同一份下載清單內之主鍵值亦不得僅大小寫不同。不合者須由使用端先編碼，或於funDownload略過；未先處理者：
+ * (1) 新增與變更項不呼叫funAdd與funModify而列於failed，error事件之msg為固定訊息invalid primary key value: must be a single file or folder name，其餘項照常；
+ * (2) 僅大小寫不同者以清單較前之項為準，只有較後者依(1)處置；惟不分大小寫之檔案系統上兩者之數據檔為同一檔，故funDownload不得寫出較後者之檔，否則較前之項以其內容進入fdDwCurrent；
+ * (3) 刪除項不受此限，照常呼叫funRemove，使舊版已收之項仍可刪除；惟<主鍵值>.json不能作為單一檔名者，不讀寫刪任何以其組出之路徑，屬上述找不到數據檔者；
+ * (4) 內容未變之項不列failed；清單有此類項者，該輪不做完全同步而一律逐項搬移，其於fdDwCurrent之既有檔因此保留，清單以外多出之檔亦不移除。
+ * 兩項判定可由w-dwdata-builder/src/isIdName.mjs與w-dwdata-builder/src/genIsCaseDup.mjs匯入使用。
+ *
+ * 未給funGetCurrent者，以fdDwCurrent第1層之<主鍵值>.json為前次數據，其他檔案與子資料夾不讀取。讀得到而內容無效者(不是JSON、不是一般物件、主鍵值不是非空字串或有限數字、主鍵值與檔名不符)視為沒有該項，本輪下載有該項時以新增重新處理，並發出1筆warn事件read-data-from-current(欄位num為檔數)。讀取失敗(訊息failed to read fdDwCurrent或failed to list fdDwCurrent，系統錯誤碼於code)或第1層有連結(invalid fdDwCurrent: must not contain a symbolic link or junction)時本輪取消，不當成沒有前次數據。前次數據存於他處(如使用端資料庫)，或對無效之檔另有處置者，須自給funGetCurrent。
+ *
+ * 逐項覆蓋與完全同步皆先寫fdDwCurrent內之暫存檔(名稱以.tmp結尾)再改名就位，不留寫到一半之數據檔；fdDwCurrent內該項之數據檔為連結者不經連結寫入其指向，該項屬複製失敗；被其他程式開著者(Windows)重試後仍不能改名亦同。行程中途被終止時可能留下暫存檔，於下一次有差異且全部處理成功之輪(完全同步)移除，故自給之funGetCurrent須只讀.json檔。以改名就位者為新檔，不沿用被取代之檔之權限、擁有者、建立時間等屬性。
  * 檔案複製或刪除失敗時其餘項照常搬移，之後於結束前階段記錄error事件(訊息為failed to delete data file from fdDwCurrent或failed to copy data file to fdDwCurrent)，且不呼叫funBeforeEnd。未能更新之項於fdDwCurrent維持前次內容：前次數據由fdDwCurrent讀回者，下輪再比對出同一差異而處理；由他處(如使用端資料庫)提供者因使用端函數已成功而比對不出差異，至該項再有變更並處理成功之輪，或下一次有差異且全部處理成功之輪((2)之完全同步)才補回。逐項搬移時數據檔之狀態讀不到者(如無權限、被占用)同此，不視為找不到數據檔而不計入num；例外：主鍵值過長而使<主鍵值>.json之名稱或路徑超過檔案系統上限者，不可能有數據檔，屬找不到數據檔而計入num
  *
- * 選項以wsemi之getOptReader讀取(只讀opt之自有屬性)：opt未給或為null視為全部未給，給了而非一般物件即reject。keyId、五個資料夾、timeToleranceRemove、funAfterStart與funBeforeEnd未給(undefined、null)取預設，給了而無效即reject(訊息invalid opt.<鍵名>: must be …)；funDownload、funGetCurrent、funAdd、funModify與funRemove為必須。
- * 五個資料夾(fdTagRemove、fdDwAttime、fdDwCurrent、fdTaskCpActualSrc、fdTaskCpSrc)須非空白字串，且任兩個不得相同或互相包含，否則reject(invalid working folders: they must not be the same or contain one another)；依實際位置判定(wsemi之fsIsPathOverlap：跟進目錄連結、8.3短名與長路徑前綴，尚不存在者以最長之既存上層推算，Windows不分大小寫)，任一資料夾之實際位置無從判定(懸空連結、無權限等)亦reject(invalid working folders: they must be paths whose real location can be read)。
- * 上述檢測全部通過後才建立資料夾；本套件建立之四個資料夾(fdTagRemove以外者)建不起來或不是資料夾時reject(invalid <鍵名>: can not be created or used as a folder，系統錯誤碼於code)。
+ * 選項以wsemi之getOptReader讀取(只讀opt之自有屬性)：opt未給或為null視為全部未給，給了而非一般物件即reject。keyId、五個資料夾、timeToleranceRemove、funAfterStart與funBeforeEnd未給(undefined、null)取預設，給了而無效即reject(訊息invalid opt.<鍵名>: must be …)；funDownload、funAdd、funModify與funRemove為必須；funGetCurrent可不給，給了而非函數仍reject。
+ * 五個資料夾(fdTagRemove、fdDwAttime、fdDwCurrent、fdTaskCpActualSrc、fdTaskCpSrc)須非空白字串，且任兩個不得相同或互相包含，否則reject(invalid working folders: they must not be the same or contain one another)；依實際位置判定(wsemi之fsIsPathOverlap：跟進目錄連結、8.3短名與長路徑前綴，尚不存在者以最長之既存上層推算，Windows不分大小寫)，任一資料夾之實際位置無從判定(懸空連結、無權限等)亦reject(invalid working folders: they must be paths whose real location can be read)。fdDwAttime與fdDwCurrent本身不得為連結(含junction)，否則reject(invalid <鍵名>: must not be a symbolic link or junction)，因完全同步遇來源為連結即失敗，遇目標為連結則不移除已刪除項之檔，兩者皆使同一差異每輪重複處理；其上層為連結者，與其餘三個資料夾本身為連結者照收。重疊之檢測只在一次呼叫之內；同一工作目錄有兩個以上之建置者，須各自給不同之五個資料夾，皆用預設時彼此移除對方之任務紀錄與數據檔。
+ * 上述檢測全部通過後才建立資料夾；本套件建立之四個資料夾(fdTagRemove以外者)建不起來或不是資料夾時，及fdDwAttime與fdDwCurrent是否為連結無從判定時，reject(invalid <鍵名>: can not be created or used as a folder，系統錯誤碼於code)。
  *
  * @param {Object} [opt={}] 輸入設定物件，預設{}
  * @param {String} [opt.keyId='id'] 輸入各筆數據之主鍵字串，須為非空白字串，預設'id'
@@ -45,17 +59,17 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  * @param {String} [opt.fdDwCurrent='./_dwCurrent'] 輸入儲存前次數據資料夾字串，僅收處理成功之項(見上方說明)，預設'./_dwCurrent'
  * @param {String} [opt.fdTaskCpActualSrc=`./_taskCpActualSrc`] 輸入任務狀態之來源端完整資料夾字串，預設`./_taskCpActualSrc`
  * @param {String} [opt.fdTaskCpSrc=`./_taskCpSrc`] 輸入任務狀態之來源端資料夾字串，預設`./_taskCpSrc`
- * @param {Object} [opt.srLog=null] 輸入事件紀錄物件，需提供函數info、warn與error，各接收一紀錄物件，供偵測數據變更時紀錄各階段事件，未提供時不進行紀錄，其中warn用於本輪有逐項處理失敗項(事件fail-items-stage-main)與成功項找不到數據檔(事件move-data-to-current)時之紀錄，紀錄函數同步拋錯或回傳之Promise(含thenable)被reject皆不影響本輪，useShowLog時於console輸出固定訊息srLog.<函數名> failed，預設null
+ * @param {Object} [opt.srLog=null] 輸入事件紀錄物件，需提供函數info、warn與error，各接收一紀錄物件，供偵測數據變更時紀錄各階段事件，未提供時不進行紀錄，各函數於每筆紀錄取用一次而不於建構時預先取用，其中warn用於本輪有逐項處理失敗項(事件fail-items-stage-main)、成功項找不到數據檔(事件move-data-to-current)與未給funGetCurrent而fdDwCurrent有無效之數據檔(事件read-data-from-current)時之紀錄，紀錄函數同步拋錯或回傳之Promise(含thenable)被reject皆不影響本輪，useShowLog時於console輸出固定訊息srLog.<函數名> failed，預設null
  * @param {Boolean} [opt.useShowLog=true] 輸入是否於偵測過程將錯誤與取消訊息輸出至console布林值，預設true
  * @param {Function} [opt.funDownload=null] 輸入取得下載數據之函數，回傳資料陣列，為必須，預設null
- * @param {Function} [opt.funGetCurrent=null] 輸入取得前次數據之函數，回傳資料陣列，為必須，預設null
+ * @param {Function} [opt.funGetCurrent=null] 輸入取得前次數據之函數，回傳資料陣列，未給時讀取fdDwCurrent之數據檔(見上方說明)，預設null
  * @param {Function} [opt.funAdd=null] 輸入當有新資料時，需要連動處理之函數，須可重複執行，為必須，預設null
  * @param {Function} [opt.funModify=null] 輸入當有資料需更新時，需要連動處理之函數，須可重複執行，為必須，預設null
  * @param {Function} [opt.funRemove=null] 輸入當有資料需刪除時，需要連動處理之函數，須可重複執行，為必須，預設null
  * @param {Function} [opt.funAfterStart=null] 輸入偵測程序剛開始啟動時，需要處理之函數，可為async函數或回傳thenable，皆等待其完成，預設null
  * @param {Function} [opt.funBeforeEnd=null] 輸入偵測程序要結束前，需要處理之函數，可為async函數或回傳thenable，皆等待其完成，接收本輪結果物件{ success: { add, modify, remove }, failed, msgCancel, compare }：success各陣列為處理成功之主鍵值，failed各項為{ id, mode, event, msg }，msgCancel為本輪取消訊息(否則為空字串)，compare為比對所得之筆數{ numRemove, numAdd, numModify, numSame }(本輪未完成比對者為null)；呼叫時fdDwCurrent已依上方說明更新完畢，預設null
  * @param {Number|String} [opt.timeToleranceRemove=0] 輸入刪除任務之防抖時長，單位ms，須為非負安全整數(十進位數字字串照收)，預設0，代表不使用；只延後移除排程器之觸發任務紀錄(fdTaskCpSrc)，不延後刪除本身：偵測到缺漏之當輪即呼叫funRemove，刪除須延後確認者不適用(見w-data-scheduler README之〈何時用 / 不適用〉)
- * @returns {Object} 回傳事件物件，可呼叫函數on監聽change與end事件，end事件之監聽函數接收本輪結果物件(內容同funBeforeEnd所接收者)。監聽函數同步拋錯或其回傳之原生Promise被reject(如async監聽函數)皆不影響本輪：有監聽error事件時交其處理，否則以srLog.error紀錄事件listener-error(原錯誤有字串代碼者另帶code)，useShowLog時另輸出至console
+ * @returns {Object} 回傳事件物件，可呼叫函數on監聽change與end事件，end事件之監聽函數接收本輪結果物件(內容同funBeforeEnd所接收者)。監聽函數同步拋錯或其回傳之原生Promise被reject(如async監聽函數)皆不影響本輪：有監聽error事件時交其處理，否則以srLog.error紀錄事件listener-error(原錯誤有字串代碼者另帶code，有整數httpStatus者另帶httpStatus)，useShowLog時另輸出至console
  * @example
  *
  * import fs from 'fs'
@@ -126,32 +140,6 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  *     return items
  * }
  *
- * //funGetCurrent
- * let funGetCurrent = async() => {
- *
- *     //vfps
- *     let vfps = w.fsTreeFolder(fdDwCurrent, { levelLimit: 1 })
- *     // console.log('vfps', vfps)
- *
- *     //items
- *     let items = []
- *     _.each(vfps, (v) => {
- *
- *         //check, 只讀各項之數據檔
- *         if (v.isFolder || !_.endsWith(v.name, '.json')) {
- *             return
- *         }
- *
- *         let j = fs.readFileSync(v.path, 'utf8')
- *         let item = JSON.parse(j)
- *
- *         items.push(item)
- *
- *     })
- *
- *     return items
- * }
- *
  * //funRemove
  * let funRemove = async(v) => {
  *
@@ -196,7 +184,6 @@ import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
  *     fdTaskCpActualSrc,
  *     fdTaskCpSrc,
  *     funDownload,
- *     funGetCurrent,
  *     funRemove,
  *     funAdd,
  *     funModify,
@@ -272,9 +259,9 @@ let WDwdataBuilder = async(opt = {}) => {
         return fun
     }
 
-    //funDownload, funGetCurrent, funAdd, funModify, funRemove, 必須
+    //funDownload, funAdd, funModify, funRemove, 必須; funGetCurrentCall, 未給者改讀fdDwCurrent之數據檔(見funGetCurrentDef), 給了而非函數即拒絕
     let funDownload = reqFun('funDownload')
-    let funGetCurrent = reqFun('funGetCurrent')
+    let funGetCurrentCall = rd.strict('funGetCurrent', null, isfun, 'a function')
     let funAdd = reqFun('funAdd')
     let funModify = reqFun('funModify')
     let funRemove = reqFun('funRemove')
@@ -305,6 +292,14 @@ let WDwdataBuilder = async(opt = {}) => {
         throw new Error('invalid working folders: they must not be the same or contain one another')
     }
 
+    //fdDwAttime與fdDwCurrent本身為連結者拒絕: 完全同步(fsSyncFolder)遇來源為連結即失敗, 遇目標為連結則不移除已刪除項之檔, 不先拒者每輪重複處理同一差異; 種類判不出者亦拒絕(系統錯誤碼設於code)
+    //先以path.resolve去除結尾之分隔字元, 使所判定者恆為該項目本身而非連結所指之資料夾; 上層為連結者照收, 其餘三夾不參與同步而不查
+    each({ fdDwAttime, fdDwCurrent }, (fd, name) => {
+        if (chkFsResult(fsGetEntryKind(path.resolve(fd)), `invalid ${name}: can not be created or used as a folder`) === 'link') {
+            throw new Error(`invalid ${name}: must not be a symbolic link or junction`)
+        }
+    })
+
     //prepFolder, 本套件負責建立之資料夾: 已可作為資料夾使用(含指向資料夾之連結)者不動, 否則建立; 建立不成即拒絕(固定訊息不帶路徑, 系統錯誤碼設於code), 否則之後每輪才失敗
     let prepFolder = (fd, name) => {
         if (fsIsFolder(fd, { followLink: true })) {
@@ -331,10 +326,10 @@ let WDwdataBuilder = async(opt = {}) => {
     //ev, 排程器回傳之事件物件
     let ev = null
 
-    //getFpItem, 取得資料夾fd內主鍵值id之數據檔<id>.json路徑; <id>.json不能作為單一檔名(isFileName, 各平台皆用Windows之規則並拒保留裝置名)或組出之路徑不在fd之內(isPathInside)時回傳空字串, 避免操作到非該項數據檔之路徑
-    let getFpItem = (fd, id) => {
+    //getFpItem, 取得資料夾fd內主鍵值id之數據檔<id>.json路徑; 主鍵值經isUsable判定為不可用或組出之路徑不在fd之內(isPathInside)時回傳空字串, 避免操作到非該項數據檔之路徑
+    let getFpItem = (fd, id, isUsable) => {
         let fn = `${id}.json`
-        if (!isFileName(fn, { platform: 'win32', win32Strict: true })) {
+        if (!isUsable(id)) {
             return ''
         }
         let fp = `${fd}/${fn}`
@@ -354,13 +349,14 @@ let WDwdataBuilder = async(opt = {}) => {
         }
     }
 
-    //callSrLog, 有提供函數srLog[level]時呼叫之, 同步拋錯與回傳之Promise(含thenable)被reject皆接住, 不影響結束前階段亦不成為未處理之rejection; 不等待其完成
+    //callSrLog, 有提供函數srLog[level]時呼叫之(每筆紀錄只取一次, 判定與呼叫為同一函數; 建構時不預先取用, 使用端可於其後換上), 同步拋錯與回傳之Promise(含thenable)被reject皆接住, 不影響結束前階段亦不成為未處理之rejection; 不等待其完成
     let callSrLog = (level, o) => {
         try {
-            if (!isfun(get(srLog, level))) {
+            let fun = get(srLog, level)
+            if (!isfun(fun)) {
                 return
             }
-            let r = srLog[level](o)
+            let r = fun.call(srLog, o)
             if (r !== null && (typeof r === 'object' || typeof r === 'function')) {
                 Promise.resolve(r).then(undefined, () => {
                     warnSrLogFail(level)
@@ -385,7 +381,7 @@ let WDwdataBuilder = async(opt = {}) => {
         },
     }
 
-    //logListenerError, 紀錄監聽函數拋出之錯誤(err取自evEmit交給funLog之細節, 為已由wsemi遮憑證之拷貝): console(useShowLog)與srLog.error(錯誤有字串代碼者另帶code, 同w-data-scheduler); 不派發change事件, 免拋錯之監聽函數遞迴
+    //logListenerError, 紀錄監聽函數拋出之錯誤(err取自evEmit交給funLog之細節, 為已由wsemi遮憑證之拷貝): console(useShowLog)與srLog.error(錯誤有字串代碼者另帶code, 有整數httpStatus者另帶httpStatus, 皆不轉型, 同w-data-scheduler); 不派發change事件, 免拋錯之監聽函數遞迴
     let logListenerError = (name, err) => {
         if (useShowLog) {
             try {
@@ -394,7 +390,14 @@ let WDwdataBuilder = async(opt = {}) => {
             catch (errConsole) {}
         }
         let code = get(err, 'code')
-        callSrLog('error', { event: 'listener-error', name, ...(isestr(code) ? { code } : {}), msg: getErrorMessage(err) })
+        let httpStatus = get(err, 'httpStatus')
+        callSrLog('error', {
+            event: 'listener-error',
+            name,
+            ...(isestr(code) ? { code } : {}),
+            ...(Number.isInteger(httpStatus) ? { httpStatus } : {}),
+            msg: getErrorMessage(err),
+        })
     }
 
     //reportListenerError, evEmit之funLog: 監聽函數同步拋錯或其回傳之原生Promise被reject而未監聽error事件(detail.err), 或error監聽函數本身亦失敗(另有detail.err2)
@@ -410,6 +413,60 @@ let WDwdataBuilder = async(opt = {}) => {
     let emitWarn = (o) => {
         evEmit(ev, 'change', [{ type: 'warn', ...o }], { tag: 'w-dwdata-builder', funLog: reportListenerError })
         callSrLog('warn', o)
+    }
+
+    //funGetCurrentDef, 未給funGetCurrent時讀取fdDwCurrent之數據檔; 內容無效者視為沒有該項(本輪下載有該項時以新增重新處理)而發出1筆warn; 讀取失敗或有連結者拋錯, 由排程器取消本輪
+    let funGetCurrentDef = async() => {
+        let { items, numInvalid } = readDataItems(fdDwCurrent, 'fdDwCurrent', keyId)
+        if (numInvalid > 0) {
+            emitWarn({ event: 'read-data-from-current', num: numInvalid, msg: 'some data files in fdDwCurrent are not valid, their items are treated as missing' })
+        }
+        return items
+    }
+
+    //idsDup, hasBadName, 本輪下載清單內與較前之項僅大小寫不同之主鍵值, 與是否有主鍵值不能作為檔名或資料夾名者(一次呼叫只執行一輪, 不必重置)
+    let idsDup = new Set()
+    let hasBadName = false
+
+    //funDownloadNec, 取得下載數據後依序判定各主鍵值, 回傳值原樣交給排程器; 不是陣列者, 與列不是物件、主鍵值無效或讀取即拋錯者, 皆由排程器取消本輪, 於此不處置
+    let funDownloadNec = async() => {
+        let items = await funDownload()
+        let isCaseDup = genIsCaseDup()
+        each(isarr(items) ? items : [], (v) => {
+            try {
+                let id = v[keyId]
+                if (!isIdName(id)) {
+                    hasBadName = true
+                }
+                if (isCaseDup(id)) {
+                    idsDup.add(id)
+                }
+            }
+            catch (err) {}
+        })
+        return items
+    }
+
+    //chkId, 新增與變更項之主鍵值不能作為檔名或資料夾名, 或與清單內較前之項僅大小寫不同者拋錯(固定訊息不帶主鍵值), 該項列為失敗而不呼叫使用端函數: 使用端多以主鍵值組出檔名, 呼叫後寫不出或覆寫他項, 而數據檔又進不了fdDwCurrent, 每輪重複處理
+    let chkId = (v) => {
+        if (!isIdName(v[keyId]) || idsDup.has(v[keyId])) {
+            throw new Error('invalid primary key value: must be a single file or folder name')
+        }
+    }
+
+    //funAddNec, funModifyNec; funRemove不經此判定, 使舊版已收之項仍可刪除
+    let funAddNec = (v) => {
+        chkId(v)
+        return funAdd(v)
+    }
+    let funModifyNec = (v) => {
+        chkId(v)
+        return funModify(v)
+    }
+
+    //isRemovable, 刪除項只須<id>.json可作為單一檔名: 舊版所收而<id>本身不可作檔名者(如結尾為點), 其數據檔仍須移除, 否則每輪重複判為刪除
+    let isRemovable = (id) => {
+        return isFileName(`${id}.json`, { platform: 'win32', win32Strict: true })
     }
 
     //moveItems, 僅將處理成功之項搬入fdDwCurrent: 刪除項移除其數據檔, 新增與變更項以fdDwAttime之數據檔覆蓋
@@ -456,7 +513,7 @@ let WDwdataBuilder = async(opt = {}) => {
 
         //remove, 須先刪除再複製
         each(success.remove, (id) => {
-            let fp = getFpItem(fdDwCurrent, id)
+            let fp = getFpItem(fdDwCurrent, id, isRemovable)
             if (isItemFile(fp, msgDelete)) {
                 keepError(fsDeleteFile(fp), msgDelete)
             }
@@ -464,8 +521,8 @@ let WDwdataBuilder = async(opt = {}) => {
 
         //add, modify, 以fsCopyFileSafe先寫同資料夾之暫存檔再改名就位(同fsSyncFolder): 失敗時目標維持前次內容, 目標為連結者拒收而不經連結寫入其指向
         each([...success.add, ...success.modify], (id) => {
-            let fpTar = getFpItem(fdDwCurrent, id)
-            let fpSrc = fpTar === '' ? '' : getFpItem(fdDwAttime, id) //來源與目標兩路徑皆須合
+            let fpTar = getFpItem(fdDwCurrent, id, isIdName)
+            let fpSrc = fpTar === '' ? '' : getFpItem(fdDwAttime, id, isIdName) //來源與目標兩路徑皆須合
             if (isItemFile(fpSrc, msgCopy)) {
                 keepError(fsCopyFileSafe(fpSrc, fpTar), msgCopy)
             }
@@ -494,14 +551,14 @@ let WDwdataBuilder = async(opt = {}) => {
         //success, compare(比對所得之筆數, 未完成比對者為null)
         let { success, compare } = res
 
-        //check, 比對出之項全部處理成功時, 將fdDwAttime完全同步至fdDwCurrent; 筆數只取自排程器之本輪結果, 不取自事件或紀錄(其監聽函數可被使用端移除, 其內容可被改動)
+        //check, 比對出之項全部處理成功時, 將fdDwAttime完全同步至fdDwCurrent; 清單有主鍵值不能作檔名者(內容未變, 否則已列失敗)不完全同步, 免移除其於fdDwCurrent之既有檔而使下輪判為新增; 筆數只取自排程器之本輪結果, 不取自事件或紀錄(其監聽函數可被使用端移除, 其內容可被改動)
         let numDone = size(success.add) + size(success.modify) + size(success.remove)
-        if (compare !== null && numDone === compare.numRemove + compare.numAdd + compare.numModify) {
+        if (!hasBadName && compare !== null && numDone === compare.numRemove + compare.numAdd + compare.numModify) {
             await fsSyncFolder(fdDwAttime, fdDwCurrent)
             return
         }
 
-        //有處理失敗或未處理之項, 僅搬移成功項, 其餘維持前次內容, 使下輪比對仍有差異而重試
+        //有處理失敗或未處理之項(或清單有主鍵值不能作檔名者), 僅搬移成功項, 其餘維持前次內容, 使下輪比對仍有差異而重試
         moveItems(success)
 
     }
@@ -533,10 +590,10 @@ let WDwdataBuilder = async(opt = {}) => {
         fdTaskCpSrc,
         srLog: srLogSdr,
         useShowLog,
-        funGetNew: funDownload,
-        funGetCurrent,
-        funAdd,
-        funModify,
+        funGetNew: funDownloadNec,
+        funGetCurrent: funGetCurrentCall === null ? funGetCurrentDef : funGetCurrentCall,
+        funAdd: funAddNec,
+        funModify: funModifyNec,
         funRemove,
         funAfterStart,
         funBeforeEnd,
