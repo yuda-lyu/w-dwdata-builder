@@ -1,4 +1,3 @@
-import path from 'path'
 import get from 'lodash-es/get.js'
 import each from 'lodash-es/each.js'
 import size from 'lodash-es/size.js'
@@ -19,10 +18,13 @@ import fsIsPathOverlap from 'wsemi/src/fsIsPathOverlap.mjs'
 import chkFsResult from 'wsemi/src/chkFsResult.mjs'
 import evEmit from 'wsemi/src/evEmit.mjs'
 import getErrorMessage from 'wsemi/src/getErrorMessage.mjs'
+import pm2resolve from 'wsemi/src/pm2resolve.mjs'
 import WDataScheduler from 'w-data-scheduler/src/WDataScheduler.mjs'
 import readDataItems from './readDataItems.mjs'
 import isIdName from './isIdName.mjs'
 import genIsCaseDup from './genIsCaseDup.mjs'
+import toAbsPath from './toAbsPath.mjs'
+import chkFolderLink from './chkFolderLink.mjs'
 
 
 /**
@@ -38,9 +40,9 @@ import genIsCaseDup from './genIsCaseDup.mjs'
  *
  * 主鍵值須能作為單一檔名與資料夾名：<主鍵值>與<主鍵值>.json皆合於wsemi之isFileName(各平台皆用Windows之規則：不帶路徑分隔字元(「/」與「\」)、冒號、< > " | ? *與控制字元，結尾不為點或空白，不為.與..，不為Windows之保留裝置名如nul、con)，且<主鍵值>.json不超過255字元；同一份下載清單內之主鍵值亦不得僅大小寫不同。不合者須由使用端先編碼，或於funDownload略過；未先處理者：
  * (1) 新增與變更項不呼叫funAdd與funModify而列於failed，error事件之msg為固定訊息invalid primary key value: must be a single file or folder name，其餘項照常；
- * (2) 僅大小寫不同者以清單較前之項為準，只有較後者依(1)處置；惟不分大小寫之檔案系統上兩者之數據檔為同一檔，故funDownload不得寫出較後者之檔，否則較前之項以其內容進入fdDwCurrent；
+ * (2) 僅大小寫不同者以清單較前之項為準，只有較後者依(1)處置；惟不分大小寫之檔案系統上兩者之數據檔為同一檔，故funDownload不得寫出較後者之檔，否則較前之項以其內容進入fdDwCurrent。較後者為前次已有而內容未變、較前者為新增時，當輪較後者依(4)不列failed，但全部處理成功而完全同步後其數據檔不保留，次輪起比對為新增而每輪依(1)列failed；
  * (3) 刪除項不受此限，照常呼叫funRemove，使舊版已收之項仍可刪除；惟<主鍵值>.json不能作為單一檔名者，不讀寫刪任何以其組出之路徑，屬上述找不到數據檔者；
- * (4) 內容未變之項不列failed；清單有此類項者，該輪不做完全同步而一律逐項搬移，其於fdDwCurrent之既有檔因此保留，清單以外多出之檔亦不移除。
+ * (4) 內容未變之項不列failed；清單有不能作為檔名之主鍵值者(只與他項僅大小寫不同者不計)，該輪不做完全同步而一律逐項搬移，該項於fdDwCurrent之既有檔因此保留，清單以外多出之檔亦不移除。
  * 兩項判定可由w-dwdata-builder/src/isIdName.mjs與w-dwdata-builder/src/genIsCaseDup.mjs匯入使用。
  *
  * 未給funGetCurrent者，以fdDwCurrent第1層之<主鍵值>.json為前次數據，其他檔案與子資料夾不讀取。讀得到而內容無效者(不是JSON、不是一般物件、主鍵值不是非空字串或有限數字、主鍵值與檔名不符)視為沒有該項，本輪下載有該項時以新增重新處理，並發出1筆warn事件read-data-from-current(欄位num為檔數)。讀取失敗(訊息failed to read fdDwCurrent或failed to list fdDwCurrent，系統錯誤碼於code)或第1層有連結(invalid fdDwCurrent: must not contain a symbolic link or junction)時本輪取消，不當成沒有前次數據。前次數據存於他處(如使用端資料庫)，或對無效之檔另有處置者，須自給funGetCurrent。
@@ -49,7 +51,7 @@ import genIsCaseDup from './genIsCaseDup.mjs'
  * 檔案複製或刪除失敗時其餘項照常搬移，之後於結束前階段記錄error事件(訊息為failed to delete data file from fdDwCurrent或failed to copy data file to fdDwCurrent)，且不呼叫funBeforeEnd。未能更新之項於fdDwCurrent維持前次內容：前次數據由fdDwCurrent讀回者，下輪再比對出同一差異而處理；由他處(如使用端資料庫)提供者因使用端函數已成功而比對不出差異，至該項再有變更並處理成功之輪，或下一次有差異且全部處理成功之輪((2)之完全同步)才補回。逐項搬移時數據檔之狀態讀不到者(如無權限、被占用)同此，不視為找不到數據檔而不計入num；例外：主鍵值過長而使<主鍵值>.json之名稱或路徑超過檔案系統上限者，不可能有數據檔，屬找不到數據檔而計入num
  *
  * 選項以wsemi之getOptReader讀取(只讀opt之自有屬性)：opt未給或為null視為全部未給，給了而非一般物件即reject。keyId、五個資料夾、timeToleranceRemove、funAfterStart與funBeforeEnd未給(undefined、null)取預設，給了而無效即reject(訊息invalid opt.<鍵名>: must be …)；funDownload、funAdd、funModify與funRemove為必須；funGetCurrent可不給，給了而非函數仍reject。
- * 五個資料夾(fdTagRemove、fdDwAttime、fdDwCurrent、fdTaskCpActualSrc、fdTaskCpSrc)須非空白字串，且任兩個不得相同或互相包含，否則reject(invalid working folders: they must not be the same or contain one another)；依實際位置判定(wsemi之fsIsPathOverlap：跟進目錄連結、8.3短名與長路徑前綴，尚不存在者以最長之既存上層推算，Windows不分大小寫)，任一資料夾之實際位置無從判定(懸空連結、無權限等)亦reject(invalid working folders: they must be paths whose real location can be read)。fdDwAttime與fdDwCurrent本身不得為連結(含junction)，否則reject(invalid <鍵名>: must not be a symbolic link or junction)，因完全同步遇來源為連結即失敗，遇目標為連結則不移除已刪除項之檔，兩者皆使同一差異每輪重複處理；其上層為連結者，與其餘三個資料夾本身為連結者照收。重疊之檢測只在一次呼叫之內；同一工作目錄有兩個以上之建置者，須各自給不同之五個資料夾，皆用預設時彼此移除對方之任務紀錄與數據檔。
+ * 五個資料夾(fdTagRemove、fdDwAttime、fdDwCurrent、fdTaskCpActualSrc、fdTaskCpSrc)須非空白字串，於Windows其各層名稱亦須能建立(不含< > : " | ? *與控制字元，結尾不為點或空白，不為保留裝置名如con)，否則reject(訊息invalid opt.<鍵名>: must not contain …)；相對路徑於呼叫當下依工作目錄定案，其後改變工作目錄不影響各階段。任兩個資料夾不得相同或互相包含，否則reject(invalid working folders: they must not be the same or contain one another)；依實際位置判定(wsemi之fsIsPathOverlap：跟進目錄連結、8.3短名與長路徑前綴，尚不存在者以最長之既存上層推算，Windows不分大小寫)，任一資料夾之實際位置無從判定(懸空連結、無權限等)亦reject(invalid working folders: they must be paths whose real location can be read)。fdDwAttime與fdDwCurrent本身不得為連結(含junction)，否則reject(invalid <鍵名>: must not be a symbolic link or junction)，因完全同步遇來源為連結即失敗，遇目標為連結則不移除已刪除項之檔，兩者皆使同一差異每輪重複處理；判定對象為作業系統依該路徑實際到達之項目，路徑以分隔字元結尾者亦同；其上層為連結者，與其餘三個資料夾本身為連結者照收。重疊之檢測只在一次呼叫之內；同一工作目錄有兩個以上之建置者，須各自給不同之五個資料夾，皆用預設時彼此移除對方之任務紀錄與數據檔。
  * 上述檢測全部通過後才建立資料夾；本套件建立之四個資料夾(fdTagRemove以外者)建不起來或不是資料夾時，及fdDwAttime與fdDwCurrent是否為連結無從判定時，reject(invalid <鍵名>: can not be created or used as a folder，系統錯誤碼於code)。
  *
  * @param {Object} [opt={}] 輸入設定物件，預設{}
@@ -69,6 +71,8 @@ import genIsCaseDup from './genIsCaseDup.mjs'
  * @param {Function} [opt.funAfterStart=null] 輸入偵測程序剛開始啟動時，需要處理之函數，可為async函數或回傳thenable，皆等待其完成，預設null
  * @param {Function} [opt.funBeforeEnd=null] 輸入偵測程序要結束前，需要處理之函數，可為async函數或回傳thenable，皆等待其完成，接收本輪結果物件{ success: { add, modify, remove }, failed, msgCancel, compare }：success各陣列為處理成功之主鍵值，failed各項為{ id, mode, event, msg }，msgCancel為本輪取消訊息(否則為空字串)，compare為比對所得之筆數{ numRemove, numAdd, numModify, numSame }(本輪未完成比對者為null)；呼叫時fdDwCurrent已依上方說明更新完畢，預設null
  * @param {Number|String} [opt.timeToleranceRemove=0] 輸入刪除任務之防抖時長，單位ms，須為非負安全整數(十進位數字字串照收)，預設0，代表不使用；只延後移除排程器之觸發任務紀錄(fdTaskCpSrc)，不延後刪除本身：偵測到缺漏之當輪即呼叫funRemove，刪除須延後確認者不適用(見w-data-scheduler README之〈何時用 / 不適用〉)
+ * @param {Boolean} [opt.debug=false] 輸入是否於opt出現非預期輸入時輸出警告布林值，須恰為true才生效，警告為固定詞彙(不含輸入值)，同一鍵同一行程只警告一次，預設false
+ * @param {Function} [opt.funLog=null] 輸入警告之出口函數，格式為(msg, { fn, reason, key })=>{}，其中fn為警告來源之標籤'w-dwdata-builder WDwdataBuilder'，僅opt.debug為true時使用，未給則以console.warn輸出，預設null
  * @returns {Object} 回傳事件物件，可呼叫函數on監聽change與end事件，end事件之監聽函數接收本輪結果物件(內容同funBeforeEnd所接收者)。監聽函數同步拋錯或其回傳之原生Promise被reject(如async監聽函數)皆不影響本輪：有監聽error事件時交其處理，否則以srLog.error紀錄事件listener-error(原錯誤有字串代碼者另帶code，有整數httpStatus者另帶httpStatus)，useShowLog時另輸出至console
  * @example
  *
@@ -235,20 +239,25 @@ let WDwdataBuilder = async(opt = {}) => {
     //keyId, 各筆數據之主鍵字串
     let keyId = rd.strict('keyId', 'id', isestrNonBlank, 'a non-empty string')
 
+    //rdFd, 讀取工作資料夾: 名稱不能建立者(winName, 判定同wsemi之建立資料夾函數)一併拒絕; 檢測後轉為呼叫當下之絕對路徑, 其後各階段(由排程器於等待之後呼叫)只用該值, 不受工作目錄之改變影響
+    let rdFd = (key, def) => {
+        return toAbsPath(rd.strictPath(key, def, { nonBlank: true, winName: true }))
+    }
+
     //fdTagRemove, 暫存標記為刪除數據資料夾
-    let fdTagRemove = rd.strictPath('fdTagRemove', './_tagRemove', { nonBlank: true })
+    let fdTagRemove = rdFd('fdTagRemove', './_tagRemove')
 
     //fdDwAttime
-    let fdDwAttime = rd.strictPath('fdDwAttime', './_dwAttime', { nonBlank: true })
+    let fdDwAttime = rdFd('fdDwAttime', './_dwAttime')
 
     //fdDwCurrent
-    let fdDwCurrent = rd.strictPath('fdDwCurrent', './_dwCurrent', { nonBlank: true })
+    let fdDwCurrent = rdFd('fdDwCurrent', './_dwCurrent')
 
     //fdTaskCpActualSrc, 儲存完整任務狀態資料夾
-    let fdTaskCpActualSrc = rd.strictPath('fdTaskCpActualSrc', './_taskCpActualSrc', { nonBlank: true })
+    let fdTaskCpActualSrc = rdFd('fdTaskCpActualSrc', './_taskCpActualSrc')
 
     //fdTaskCpSrc
-    let fdTaskCpSrc = rd.strictPath('fdTaskCpSrc', './_taskCpSrc', { nonBlank: true })
+    let fdTaskCpSrc = rdFd('fdTaskCpSrc', './_taskCpSrc')
 
     //reqFun, 讀取必須之函數
     let reqFun = (key) => {
@@ -293,11 +302,9 @@ let WDwdataBuilder = async(opt = {}) => {
     }
 
     //fdDwAttime與fdDwCurrent本身為連結者拒絕: 完全同步(fsSyncFolder)遇來源為連結即失敗, 遇目標為連結則不移除已刪除項之檔, 不先拒者每輪重複處理同一差異; 種類判不出者亦拒絕(系統錯誤碼設於code)
-    //先以path.resolve去除結尾之分隔字元, 使所判定者恆為該項目本身而非連結所指之資料夾; 上層為連結者照收, 其餘三夾不參與同步而不查
+    //上層為連結者照收, 其餘三夾不參與同步而不查
     each({ fdDwAttime, fdDwCurrent }, (fd, name) => {
-        if (chkFsResult(fsGetEntryKind(path.resolve(fd)), `invalid ${name}: can not be created or used as a folder`) === 'link') {
-            throw new Error(`invalid ${name}: must not be a symbolic link or junction`)
-        }
+        chkFolderLink(fd, name)
     })
 
     //prepFolder, 本套件負責建立之資料夾: 已可作為資料夾使用(含指向資料夾之連結)者不動, 否則建立; 建立不成即拒絕(固定訊息不帶路徑, 系統錯誤碼設於code), 否則之後每輪才失敗
@@ -357,11 +364,11 @@ let WDwdataBuilder = async(opt = {}) => {
                 return
             }
             let r = fun.call(srLog, o)
-            if (r !== null && (typeof r === 'object' || typeof r === 'function')) {
-                Promise.resolve(r).then(undefined, () => {
+            pm2resolve(() => Promise.resolve(r))().then(({ state }) => { //先轉為Promise, 只有then之物件亦接得到其失敗
+                if (state !== 'success') {
                     warnSrLogFail(level)
-                })
-            }
+                }
+            })
         }
         catch (err) {
             warnSrLogFail(level)

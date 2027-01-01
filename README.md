@@ -26,7 +26,7 @@ A builder for download data.
 
 | 名稱 | 參數 | 說明 |
 | --- | --- | --- |
-| WDwdataBuilder | [opt], [opt.keyId], [opt.fdTagRemove], [opt.fdDwAttime], [opt.fdDwCurrent], [opt.fdTaskCpActualSrc], [opt.fdTaskCpSrc], [opt.srLog], [opt.useShowLog], [opt.funDownload], [opt.funGetCurrent], [opt.funAdd], [opt.funModify], [opt.funRemove], [opt.funAfterStart], [opt.funBeforeEnd], [opt.timeToleranceRemove] | 基於檔案之下載數據變更驅動任務建構器 |
+| WDwdataBuilder | [opt], [opt.keyId], [opt.fdTagRemove], [opt.fdDwAttime], [opt.fdDwCurrent], [opt.fdTaskCpActualSrc], [opt.fdTaskCpSrc], [opt.srLog], [opt.useShowLog], [opt.funDownload], [opt.funGetCurrent], [opt.funAdd], [opt.funModify], [opt.funRemove], [opt.funAfterStart], [opt.funBeforeEnd], [opt.timeToleranceRemove], [opt.debug], [opt.funLog] | 基於檔案之下載數據變更驅動任務建構器 |
 | genIsCaseDup |  | 產生判定函數，依序傳入一份清單之各名稱，判定是否與較前之另一名稱僅大小寫不同 |
 | isIdName | id | 判定主鍵值可否作為單一檔名與資料夾名 |
 | readDataItems | fd, name, keyId | 讀取資料夾第1層之數據檔&lt;主鍵值>.json |
@@ -258,11 +258,27 @@ console.log(JSON.stringify(r2))
 
 ### 主鍵值須能作為檔名與資料夾名
 - `<主鍵值>` 與 `<主鍵值>.json` 皆須為單一檔名(各平台皆用 Windows 之規則:不帶 `/`、`\`、`:`、`< > " | ? *` 與控制字元,結尾不為點或空白,不為 `.` 與 `..`,不為 `nul`、`con` 等保留裝置名),且 `<主鍵值>.json` 不超過 255 字元.
-- 同一份下載清單之主鍵值不得僅大小寫不同.**清單之次序由 `funDownload` 決定,較前之項優先**;`funDownload` 不得寫出較後者之檔,因為在 Windows 上它與較前者為同一個檔案,會覆寫其內容.
+- 同一份下載清單之主鍵值不得僅大小寫不同.**清單之次序由 `funDownload` 決定,較前之項優先**;`funDownload` 不得寫出較後者之檔,因為在 Windows 上它與較前者為同一個檔案,會覆寫其內容.較後者為前次已有而內容未變、較前者為新增時,當輪較後者不列於 `failed`,但全部處理成功之輪之後其數據檔不保留,次輪起每輪列於 `failed`.
 - 不合之新增與變更項不呼叫 `funAdd` 與 `funModify`,列於 `failed`,`error` 事件之 `msg` 為 `invalid primary key value: must be a single file or folder name`,其餘項照常.刪除項不受此限.
 - 來源之主鍵值可能不合者,於 `funDownload` 先編碼(如 `encodeURIComponent` 後再換掉 `*` 與結尾之點)或略過.可由 `w-dwdata-builder/src/isIdName.mjs`(`isIdName(id)`)與 `w-dwdata-builder/src/genIsCaseDup.mjs`(`genIsCaseDup()` 回傳判定函數)取得同一判定.
 
 ## Breaking changes
+
+### Relative folders are fixed when the function is called, and folder names that cannot be created are rejected first
+Applies to the release after 1.1.79. It needs `w-data-scheduler` 1.0.110 or later; its [Breaking changes](https://github.com/yuda-lyu/w-data-scheduler#breaking-changes) apply to this package as well.
+
+- **Relative paths of the five folders** (including the default ones)
+    - **Before**: they were looked up again in every step. When the program changed its working directory after the call, for example with `process.chdir()`, the later steps read, wrote and removed files in the folders with the same names under the new working directory.
+    - **After**: they are turned into absolute paths when `WDwdataBuilder` is called. A later change of the working directory has no effect. Absolute paths are used as before.
+- **Folder names that cannot be created on Windows** (a name that ends with a dot or a space, a reserved name such as `con`, or a name with control characters or `< > : " | ? *`), Windows only
+    - **Before**: the call was rejected with `invalid <name>: can not be created or used as a folder` when the folder was created, so the folders before it could be left behind. A name of this kind as `fdTagRemove` was accepted when `timeToleranceRemove` was 0.
+    - **After**: the call is rejected with `invalid opt.<name>: must not contain ...` for all five folders, before any folder is created.
+- **`fdDwAttime` or `fdDwCurrent` with `..` after a symbolic link** (for example `link/../current`), on systems other than Windows
+    - **Before**: the check for a link looked at the path with `..` removed as text, which can be another item than the one the system uses. A plain folder could be rejected, and a link could be accepted.
+    - **After**: the check looks at the item that the system reaches.
+- **Migration**
+    - Give the folders of the working directory you want at the time of the call, or absolute paths.
+    - If your code compares the message for a folder name that cannot be created, use the new one.
 
 ### Ids must be valid file names, `funGetCurrent` is optional, and links are rejected as data folders
 Applies to the release after 1.1.78. It needs `w-data-scheduler` 1.0.109 or later; its [Breaking changes](https://github.com/yuda-lyu/w-data-scheduler#breaking-changes) apply to this package as well.
@@ -271,7 +287,7 @@ Applies to the release after 1.1.78. It needs `w-data-scheduler` 1.0.109 or late
     - **Before**: `funAdd` or `funModify` was called for such an item, and it was listed in `success`. Most of these items have no data file of their own in `fdDwCurrent`, so they were found as added again in every round.
     - **After**: `funAdd` and `funModify` are not called. The item is listed in `failed` in every round, and the `error` event has the message `invalid primary key value: must be a single file or folder name`. The other items are processed. The earlier one of two ids that differ only by letter case is processed as usual; the check is a simple one and may also reject a few pairs that the file system can tell apart, such as `ß` and `ẞ`.
     - Removed items are not checked: `funRemove` is called, so items that an earlier version has accepted can still be removed.
-    - An unchanged item with such an id is not listed in `failed`. In a round whose downloaded list has such an id, the items are applied one by one, and `fdDwCurrent` is not made an exact copy of `fdDwAttime`, even when every item succeeds. The file of that item stays, and so do other files in `fdDwCurrent`; other files in `fdDwAttime` are not copied.
+    - An unchanged item with such an id is not listed in `failed`. In a round whose downloaded list has an id that cannot be a file or folder name, the items are applied one by one, and `fdDwCurrent` is not made an exact copy of `fdDwAttime`, even when every item succeeds. The file of that item stays, and so do other files in `fdDwCurrent`; other files in `fdDwAttime` are not copied. This does not apply to a list whose ids only differ by letter case: if the later one of such a pair was there before and is unchanged, and the earlier one is new, the later one is not listed in `failed` in that round, but its file is not kept when every item succeeds. From the next round on it is found as added and is listed in `failed` in every round.
 - **`funGetCurrent`**
     - **Before**: it had to be given.
     - **After**: when it is not given (`undefined` or `null`), the `.json` files in `fdDwCurrent` are read. A value that is not a function is still rejected.

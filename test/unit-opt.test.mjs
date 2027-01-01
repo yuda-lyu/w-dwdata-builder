@@ -432,6 +432,30 @@ describe('opt', function() {
             })
         })
 
+        //名稱不能建立者(wsemi之winName, 只於Windows判定)於入口拒絕, 先於建立任何資料夾; 訊息帶鍵名而不帶路徑
+        _.each(keysFd, (k) => {
+            _.each([
+                ['結尾為點', './a.'],
+                ['結尾為空白', './a '],
+                ['保留裝置名', './con'],
+                ['上層為保留裝置名', './nul/a'],
+                ['含不允許之字元', './a<b'],
+                ['含冒號', './a:b'],
+                ['上層含不允許之字元', './a?b/c'],
+            ], ([name, v]) => {
+                it(`${k}之名稱${name}時於Windows上reject且不建立任何資料夾`, async function() {
+                    if (process.platform !== 'win32') {
+                        this.skip() //其他平台為合法名稱
+                    }
+                    let fd = getCase(`fdName-${k}-${name}`)
+                    let err = await inCwd(fd, () => tryBuild(base({ [k]: v })))
+                    assert.ok(err !== null && err.message.startsWith(`invalid opt.${k}: must`), String(err && err.message))
+                    assert.ok(!err.message.includes(v))
+                    assert.strict.deepEqual(fs.readdirSync(fd), [])
+                })
+            })
+        })
+
         _.each([['未給', undefined], ['null', null]], ([name, v]) => {
             it(`五個資料夾${name}時用預設名稱`, async function() {
                 let fd = getCase(`fdDef-${name}`)
@@ -728,6 +752,26 @@ describe('opt', function() {
                 fs.rmdirSync(link)
             })
 
+        })
+
+        //「連結/../x」所到之處因系統而異: Windows以字面消去.., 其他平台由連結之目標往上; 判定須與系統實際所到者一致
+        _.each(keysFdNoLink, (k) => {
+            it(`${k}為「連結/../x」時依系統實際所到之處判定, 不以字面所見之另一項目誤拒或漏拒`, async function() {
+                let fd = getLinkCase(`linkUp-${k}`)
+                let isWin = process.platform === 'win32'
+                fs.mkdirSync(path.join(fd, 'real', 'deep'))
+                fs.symlinkSync(path.join(fd, 'real', 'deep'), path.join(fd, 'alias'), 'junction') //alias/..於其他平台為real, 於Windows為fd
+                fs.symlinkSync(path.join(fd, 'real', 'deep'), path.join(fd, 'x1'), 'junction') //只有字面所見者為連結
+                fs.symlinkSync(path.join(fd, 'real', 'deep'), path.join(fd, 'real', 'x2'), 'junction') //只有實際所到者為連結
+                let build = (name) => inCwd(fd, () => tryBuild(base({ [k]: `./alias/../${name}` })))
+                let e1 = await build('x1')
+                let e2 = await build('x2')
+                assert.strict.deepEqual([e1 && e1.message, e2 && e2.message], isWin ? [msgLink(k), null] : [null, msgLink(k)])
+                assert.strict.deepEqual(fs.existsSync(path.join(fd, 'real', 'x1')), !isWin)
+                _.each(['alias', 'x1', 'real/x2'], (v) => {
+                    fs.unlinkSync(path.join(fd, v))
+                })
+            })
         })
 
         it('fdDwAttime與fdDwCurrent之上層為連結時照常(尚不存在者建立於連結目標內)', async function() {

@@ -1039,6 +1039,19 @@ describe('syncCurrent', function() {
         assert.strict.deepEqual(r3.snapCur, toFiles([neu('KEY')]))
     })
 
+    it('僅大小寫不同之兩項, 較前者為新增而較後者為前次已有且內容未變時: 當輪較後者不列failed而其數據檔不保留, 次輪起每輪列failed', async function() {
+        let env = getEnv('idCaseSame')
+        putCurrent(env, [old('Abc')])
+        let items = [neu('abc'), old('Abc')]
+        let funDownload = genDownloadBad(env, items, [items[0]]) //依文件之要求不寫出較後者之檔
+        let r1 = await run(env, { funDownload, funGetCurrent: null })
+        assert.strict.deepEqual([r1.calls, idsFailed(r1), r1.snapCur], [['add:abc'], [], toFiles([neu('abc')])])
+        for (let k of ['次輪', '第3輪']) {
+            let r = await run(env, { funDownload, funGetCurrent: null })
+            assert.strict.deepEqual([r.calls, idsFailed(r), r.snapCur], [[], ['Abc'], toFiles([neu('abc')])], k)
+        }
+    })
+
     it('同一主鍵值(含數字)於各輪重複出現時不視為僅大小寫不同: 判定只在一輪之清單內', async function() {
         let env = getEnv('idCaseRounds')
         let r1 = await run(env, { download: [neu('Key'), neu(5)] })
@@ -1241,7 +1254,7 @@ describe('syncCurrent', function() {
         assert.strict.equal(r.argsBeforeEnd.length, 1)
     })
 
-    it('fdDwCurrent給磁碟機代號時, 組出之磁碟根路徑不在該資料夾內, 不讀寫刪', async function() {
+    it('fdDwCurrent給磁碟機代號時, 於呼叫當下定案為該磁碟機之工作目錄, 逐項搬移於該處進行, 不碰磁碟根', async function() {
         if (process.platform !== 'win32') {
             this.skip() //磁碟機代號僅Windows之路徑語意
         }
@@ -1302,10 +1315,11 @@ describe('syncCurrent', function() {
             process.chdir(cwdOri)
         }
         assert.ok(!_.some(spy.paths, (p) => reRoot.test(p)), 'drive root path accessed')
-        assert.strict.deepEqual(_.map(warnsMove(msChange), 'num'), [2])
+        assert.strict.deepEqual(_.map(warnsMove(msChange), 'num'), [1]) //前次之idRem無數據檔
         assert.strict.deepEqual(beforeEndErrors(msChange), [])
         assert.strict.equal(argsBeforeEnd.length, 1)
         assert.strict.deepEqual(argsBeforeEnd[0].success, { add: [idAdd], modify: [], remove: [idRem] })
+        assert.strict.deepEqual(fs.readdirSync(fdCwd), [`${idAdd}.json`])
     })
 
     it('Windows上防抖刪除之主鍵值帶禁用字元(不能作待刪標記之檔名)時, 該項不等待而同輪刪除, 列success.remove並發1筆warn, 他項照常', async function() {
