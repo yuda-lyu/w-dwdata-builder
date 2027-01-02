@@ -4,7 +4,7 @@
 
 ## 1. wsemi 列舉函數之用法(R-WS-01、R-WS-02)
 
-- 依賴:`wsemi` ^1.9.135、`w-data-scheduler` ^1.0.110、`w-package-tools` ^1.1.50(devDependencies)。
+- 依賴:`wsemi` ^1.9.138、`w-data-scheduler` ^1.0.110、`w-package-tools` ^1.1.51(devDependencies)。
 - 站點全集(皆為 `fsTreeFolder(<夾>, { levelLimit: 1 })`,只列第 1 層):`src/readDataItems.mjs`(`src` 唯一之列舉呼叫)、`g_timer.mjs`(自給 `funGetCurrent` 之範例)、`test/unit-once.test.mjs`、`test/unit-srLog.test.mjs`、`test/unit-timer.test.mjs`、`test/unit-readDataItems.test.mjs`。README 與 `g.mjs` 之範例不給 `funGetCurrent`,已無列舉呼叫。
 
 ## 2. 只讓處理成功之項進 `fdDwCurrent`(R-DW-01～03)
@@ -37,7 +37,7 @@
 - 2026-11-29 完成,版本 1.1.72 已含。
 - 實作:`src/WDwdataBuilder.mjs` 之 `getFpItem`(`isIdName` 或 `isRemovable`,加 `isPathInside`)、`moveItems`(`chkFsResult`、固定訊息、來源與目標皆判);本庫自寫之名稱、路徑判定已無(盤點指令見規則帳本第 2 節)。
 - README〈Breaking changes〉與 JSDoc 已載明行為改變(含 `wsemi` 1.9.86 帶來之任務紀錄、掛載點型連結、硬連結之改變)。
-- 測試:`npm test`(10 檔 545 案:`unit-opt` 295、`unit-syncCurrent` 121、`unit-paths` 59、`unit-readDataItems` 25、`unit-srLog` 14、`unit-example` 13、`unit-cwd` 9、`unit-idName` 7、`unit-once` 1、`unit-timer` 1)。目標為真的檔案連結之 1 案須可建立檔案連結之環境,無此權限之 Windows 為 pending,該行為另有以替身模擬之案;檔名規則、資料流、磁碟機代號、不能建立之資料夾名稱等 Windows 專屬之案於非 Windows 為 pending。
+- 測試:`npm test`(10 檔 500 案:`unit-opt` 295、`unit-syncCurrent` 121、`unit-readDataItems` 25、`unit-srLog` 14、`unit-paths` 13、`unit-example` 13、`unit-cwd` 10、`unit-idName` 7、`unit-once` 1、`unit-timer` 1)。目標為真的檔案連結之 1 案須可建立檔案連結之環境,無此權限之 Windows 為 pending,該行為另有以替身模擬之案;檔名規則、資料流、磁碟機代號、不能建立之資料夾名稱等 Windows 專屬之案於非 Windows 為 pending。
   - `unit-opt`〈資料夾建不起來〉之 4 案(位置被檔案占用)期望 `code` `ENOTDIR`,於低於 1.9.128 之 `wsemi` 為紅。
   - 2026-12-24:`unit-timer` 改為逐輪收集事件、移除完全無差異之輪後比對 8 輪,階段切換與觸發錯開半個間隔;`unit-syncCurrent` 之「比對拋錯且 console 拋錯」案不再斷言 `msgCancel` 之文字。兩檔對 `w-data-scheduler` 1.0.104 與晚於 1.0.104 之版本皆全綠,與發布先後無關。
   - 測試期望已與 `w-data-scheduler` 新版(晚於 1.0.104)核對:該版之 `error` 事件多帶原錯誤之 `code`;`unit-srLog` 以完整相等比對之錯誤皆無代碼,期望值照舊不含 `code`,兩版皆全綠。
@@ -48,7 +48,7 @@
 ## 5. 選項讀取、資料夾關係與建夾(R-OPT-01～04)
 
 - 2026-12-22 完成,晚於 1.1.72;`fdDwAttime`、`fdDwCurrent` 本身為連結或種類判不出者於建構時拒絕,1.1.79 起;連結檢查依作業系統實際所到之處、五個資料夾於呼叫當下定案為絕對路徑、Windows 上不能建立之名稱於入口拒絕,晚於 1.1.79。
-- 實作:`src/WDwdataBuilder.mjs` 之選項讀取段(`getOptReader`、`rdFd`)、資料夾關係檢測、`prepFolder`,`src/chkFolderLink.mjs`(連結檢查)、`src/toAbsPath.mjs`(轉絕對路徑);測試 `test/unit-opt.test.mjs`、`test/unit-paths.test.mjs`、`test/unit-cwd.test.mjs`。
+- 實作:`src/WDwdataBuilder.mjs` 之選項讀取段(`getOptReader`、`rdFd`)、資料夾關係檢測、`prepFolder`,`src/chkFolderLink.mjs`(連結檢查);轉絕對路徑用 wsemi `fsGetAbsPath`,連結檢查所看之項目用 `fsGetEntryKind` 之 `useSelfPath`(wsemi 1.9.136 起);測試 `test/unit-opt.test.mjs`、`test/unit-paths.test.mjs`、`test/unit-cwd.test.mjs`。
 - README〈Breaking changes〉與 JSDoc 已載明行為改變。
 - 已知限制:
   - 五個資料夾之重疊只於建構當下依實際位置判定(wsemi `fsIsPathOverlap`),之後連結被改指向他處者不在其內(規則帳本 R-OPT-02);`fdDwAttime`、`fdDwCurrent` 本身是否為連結亦同,建構後才換成連結者不在其內。
@@ -74,9 +74,9 @@
   - 與較前之項僅大小寫不同而內容未變者,較前者為新增時當輪不列 `failed`,全部成功後其數據檔不保留,次輪起每輪列 `failed`;文件已寫明,不另改同步方式(R-DW-07 ⑤)。
   - 清單長期含主鍵值不合之未變項目時,每輪皆逐項搬移,`fdDwCurrent` 內清單以外之多出檔案不清理。
 
-## 8. 最近一輪(dw2080,2027-01-01,晚於 1.1.79)
+## 8. 最近一輪(2027-01-02,晚於 1.1.80)
 
-- 內容:連結檢查依作業系統實際所到之處(R-OPT-03)、五個資料夾於呼叫當下定案為絕對路徑(R-OPT-04)、不能建立之資料夾名稱於入口拒絕(R-OPT-01)、`srLog` 之回傳值改經 `pm2resolve`(R-DW-04)、僅大小寫不同而未變之項之文件更正(R-DW-07)、JSDoc 補 `opt.debug` 與 `opt.funLog`。行為改變載於 README〈Breaking changes〉首節。
-- 驗證:全套 544 passing、1 pending(pending 為目標為真的檔案連結之案,執行之機器無建立權限);`unit-opt` 與 `unit-cwd` 另於 Linux 容器全綠;有效輸入之新舊對拍 160 情境 480 輪相同,植入 5 種錯誤皆驗得出。
-- `src/toAbsPath.mjs`、`src/chkFolderLink.mjs` 於同系列套件各有同樣內容,共用函數之提案見回饋 `#23`。
+- 內容:自寫函數改用 wsemi(1.9.138)之共用函數,外部行為不變:`fsGetAbsPath`(R-OPT-04;移除 `src/toAbsPath.mjs`)、`fsGetEntryKind` 之 `useSelfPath`(R-OPT-03)與 `tooLongAsNone`(R-DW-06)、`foldFileName`(R-DW-07)、`pm2resolve`(R-DW-04)。
+- 新舊對拍:入口層、呼叫當下讀不到工作目錄 35 格、`srLog` 27 格、種類判定 137 格、全部碼位之逐字元轉小寫皆無差異;另於既有之資料夾核對實際位置得 `ENAMETOOLONG` 者由視為找不到數據檔改為讀不到(注入故障才造得出,合於 R-DW-06)。
+- 驗證:全套 499 passing、1 pending(目標為真的檔案連結之案)、0 failing;機械變異 37 項全數被殺;eslint 0。未做全套連跑 5 次與另一工作目錄。
 - 已裁示(2026-12-31):刪除項之檔名判定維持較寬,使舊版已收之項仍可刪除(R-DW-07)。

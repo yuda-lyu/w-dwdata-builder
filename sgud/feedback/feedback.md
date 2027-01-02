@@ -30,3 +30,4 @@
 | 2027-01-01 | 全域技能 | role-coder-for-validate(`references/對拍工具.md`) | #24 建議補一句:對拍之情境須確認「每一條寫檔路徑都有執行到之輪」。隨機混入無效主鍵使全部成功之輪幾乎不出現,完全同步從未執行,植入「多寫一檔」未被偵出;半數情境只用有效值後才驗得出 | 本庫本輪之新舊對拍:首版植入 5 種錯誤有 1 種未偵出,改情境後皆偵出 |
 | 2027-01-01 | 處置 | 承接 #23 | #25 **處置(2027-01-01)**:前者由主控併入既有之共用函數提案,待裁定;後者於 `wsemi` 下一輪評估以 `fsGetEntryKind` 之選項提供.定案前各套件維持內部檔,內容一致 | 主控裁定 |
 | 2027-01-01 | 處置 | 承接 #24 | #26 已寫入全域技能 role-coder-for-validate 之 `references/對拍工具.md` | 全域技能與設定庫 2027-01-01 |
+| 2027-01-02 | 處置 | 承接 #23 | #27 **已修**:wsemi 1.9.136 起提供 `fsGetAbsPath` 與 `fsGetEntryKind` 之 `useSelfPath`,本庫改用之,移除 `src/toAbsPath.mjs` 與 `src/chkFolderLink.mjs` 內之自寫路徑整理 | R-OPT-03、R-OPT-04;`unit-cwd`、`unit-paths`、`unit-opt` |

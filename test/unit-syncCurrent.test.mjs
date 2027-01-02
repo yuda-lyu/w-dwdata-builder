@@ -1204,7 +1204,7 @@ describe('syncCurrent', function() {
                                 fs[c.fun] = v.msg === 'start...' ? deny : ori
                             }
                             if (v.event === 'end' && fs.existsSync(link)) {
-                                fs.rmdirSync(link) //只移除連結本身, 供其後列出資料夾內容
+                                fs.unlinkSync(link) //只移除連結本身, 供其後列出資料夾內容
                             }
                         })
                     },
@@ -1215,7 +1215,7 @@ describe('syncCurrent', function() {
                     fs[c.fun] = ori
                 }
                 if (fs.existsSync(link)) {
-                    fs.rmdirSync(link)
+                    fs.unlinkSync(link)
                 }
             }
             assert.ok(!ori || hit > 0, `${c.name}: 替身須實際被呼叫`)

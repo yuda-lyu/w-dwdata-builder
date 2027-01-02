@@ -1,13 +1,4 @@
-
-//fold, 逐字元轉小寫; 轉小寫後長度改變之字元(如U+0130)保留原字元
-//  不以整串轉小寫: 希臘字母Σ於字尾會轉為ς, 使僅大小寫不同之名稱得到不同結果
-let fold = (name) => {
-    let cs = Array.from(name, (c) => {
-        let u = c.toLowerCase()
-        return u.length === c.length ? u : c
-    })
-    return cs.join('')
-}
+import foldFileName from 'wsemi/src/foldFileName.mjs'
 
 
 /**
@@ -38,12 +29,12 @@ let fold = (name) => {
  */
 let genIsCaseDup = () => {
 
-    //kpName, 折疊後之文字對應至最先出現之名稱
+    //kpName, 折疊後之文字對應至最先出現之名稱; 以wsemi foldFileName逐字元折疊, 不以整串轉小寫: 希臘字母Σ於字尾會轉為ς, 使僅大小寫不同之名稱得到不同結果
     let kpName = new Map()
 
     return (name) => {
         let s = String(name)
-        let k = fold(s)
+        let k = foldFileName(s)
         if (!kpName.has(k)) {
             kpName.set(k, s)
         }

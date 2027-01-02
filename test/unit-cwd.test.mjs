@@ -1,6 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import { spawnSync } from 'child_process'
+import { pathToFileURL } from 'url'
 import _ from 'lodash-es'
 import w from 'wsemi'
 import assert from 'assert/strict'
@@ -105,6 +106,37 @@ describe('cwd', function() {
             assert.equal(_.filter(_.keys(r.a), (k) => k.startsWith(`${names.fdTagRemove}/`) && k !== `${names.fdTagRemove}/`).length, 1)
         })
 
+    })
+
+    it('呼叫當下讀不到工作目錄者: 給相對路徑之鍵以固定訊息拒絕, 不拋出其他錯誤', function() {
+        let fd = path.join(fdRoot, 'nocwd')
+        w.fsCleanFolder(path.join(fd, 'a'))
+        let code = `
+            import fs from 'fs'
+            let { default: WDwdataBuilder } = await import(process.argv[1])
+            let base = JSON.parse(process.argv[2])
+            if (process.platform === 'win32') { //Windows不能刪除使用中之工作目錄, 以替身模擬
+                process.cwd = () => {
+                    throw Object.assign(new Error('ENOENT: process.cwd failed'), { code: 'ENOENT' })
+                }
+            }
+            else {
+                let fdw = process.cwd()
+                process.chdir(fdw) //清除Node所保留之工作目錄, 否則刪除後process.cwd()仍回傳原值
+                fs.rmdirSync(fdw)
+            }
+            let f = async () => []
+            let rs = []
+            for (let key of Object.keys(base)) {
+                let opt = { ...base, [key]: 'x/' + key, useShowLog: false, funDownload: f, funAdd: f, funModify: f, funRemove: f }
+                rs.push(await WDwdataBuilder(opt).then(() => 'resolved', (err) => err.message))
+            }
+            console.log(JSON.stringify(rs))`
+        let base = _.mapValues(names, (v) => path.join(fd, 'b', v))
+        let src = pathToFileURL(path.resolve('./src/WDwdataBuilder.mjs')).href
+        let r = spawnSync(process.execPath, ['--input-type=module', '-e', code, src, JSON.stringify(base)], { cwd: path.join(fd, 'a'), windowsHide: true, encoding: 'utf8', timeout: 60000 })
+        assert.deepEqual([r.status, r.stderr], [0, ''])
+        assert.deepEqual(JSON.parse(r.stdout), _.map(_.keys(names), () => 'invalid working folders: they must be paths whose real location can be read'))
     })
 
 })

@@ -162,7 +162,7 @@ describe('readDataItems', function() {
             let link = `${fd}/${c.fn}`
             fs.symlinkSync(path.resolve(fdReal), link, 'junction')
             let err = errOf(fd)
-            fs.rmdirSync(link)
+            fs.unlinkSync(link)
             assert.deepEqual([err && err.message, { ...err }], ['invalid fdX: must not contain a symbolic link or junction', {}])
         })
     })
@@ -174,7 +174,7 @@ describe('readDataItems', function() {
         fs.mkdirSync(`${fd}/sub`)
         fs.symlinkSync(path.resolve(fdReal), `${fd}/sub/linked`, 'junction')
         let r = read(fd)
-        fs.rmdirSync(`${fd}/sub/linked`)
+        fs.unlinkSync(`${fd}/sub/linked`)
         assert.deepEqual(r, { items: [{ id: 'a1' }], others: ['sub'], numInvalid: 0 })
     })
 

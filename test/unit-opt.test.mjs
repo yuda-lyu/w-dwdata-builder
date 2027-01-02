@@ -581,7 +581,7 @@ describe('opt', function() {
             }
             finally {
                 _.each(_.keys(links), (from) => {
-                    fs.rmdirSync(path.join(fd, from))
+                    fs.unlinkSync(path.join(fd, from))
                 })
             }
             _.each(mk, (v) => {
@@ -639,7 +639,7 @@ describe('opt', function() {
             fs.mkdirSync(path.join(fd, 'outside'))
             fs.symlinkSync(path.join(fd, 'outside'), path.join(fd, 'link'), 'junction')
             await inCwd(fd, () => run(base({ fdTaskCpSrc: './link' })))
-            fs.rmdirSync(path.join(fd, 'link'))
+            fs.unlinkSync(path.join(fd, 'link'))
             assert.ok(fs.statSync(path.join(fd, 'outside')).isDirectory())
         })
 
@@ -715,7 +715,7 @@ describe('opt', function() {
                 fs.symlinkSync(path.join(fd, 'real'), link, 'junction')
                 await expectLinkRejected(fd, k)
                 assert.ok(fs.lstatSync(link).isSymbolicLink())
-                fs.rmdirSync(link)
+                fs.unlinkSync(link)
             })
 
             it(`${k}本身為掛載點型junction時reject固定訊息, 不建立任何資料夾, 連結與其目標不變`, async function() {
@@ -728,7 +728,7 @@ describe('opt', function() {
                     await expectLinkRejected(fd, k)
                 }
                 finally {
-                    fs.rmdirSync(link)
+                    fs.rmdirSync(link) //掛載點型junction以unlinkSync移除得EPERM
                 }
                 assert.strict.deepEqual(fs.readdirSync(path.join(fd, 'real')), ['keep.txt'])
             })
@@ -749,7 +749,7 @@ describe('opt', function() {
                 finally {
                     fs.lstatSync = ori
                 }
-                fs.rmdirSync(link)
+                fs.unlinkSync(link)
             })
 
         })
@@ -780,7 +780,7 @@ describe('opt', function() {
             fs.symlinkSync(path.join(fd, 'real'), link, 'junction')
             await inCwd(fd, () => run(base({ fdDwAttime: './link/a', fdDwCurrent: './link/b' })))
             assert.strict.deepEqual(fs.readdirSync(path.join(fd, 'real')).sort(), ['a', 'b', 'keep.txt'])
-            fs.rmdirSync(link)
+            fs.unlinkSync(link)
         })
 
         _.each(_.difference(keysFd, keysFdNoLink), (k) => {
@@ -790,7 +790,7 @@ describe('opt', function() {
                 fs.symlinkSync(path.join(fd, 'real'), link, 'junction')
                 await inCwd(fd, () => run(base({ [k]: './link' })))
                 assert.ok(fs.lstatSync(link).isSymbolicLink())
-                fs.rmdirSync(link)
+                fs.unlinkSync(link)
                 assert.ok(fs.readdirSync(path.join(fd, 'real')).includes('keep.txt'))
             })
         })
@@ -801,7 +801,7 @@ describe('opt', function() {
             fs.symlinkSync(path.join(fd, 'real'), link, 'junction')
             let err = await inCwd(fd, () => tryBuild(base({ fdDwCurrent: './link', fdTaskCpSrc: './real/task' })))
             assert.strict.deepEqual(err.message, msgOverlap)
-            fs.rmdirSync(link)
+            fs.unlinkSync(link)
         })
 
     })
